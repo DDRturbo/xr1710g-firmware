@@ -1,0 +1,114 @@
+--- a/package/network/config/wifi-scripts/Makefile
++++ b/package/network/config/wifi-scripts/Makefile
+@@ -9,7 +9,7 @@
+ 
+ PKG_NAME:=wifi-scripts
+ PKG_VERSION:=1.0
+-PKG_RELEASE:=5
++PKG_RELEASE:=6
+ PKG_LICENSE:=GPL-2.0
+ 
+ PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
+@@ -7,7 +7,7 @@
+ 
+ import {
+ 	append, append_raw, append_value, append_vars, append_list, append_string_vars, comment, config_mark,
+-	config_rewind, push_config, set_default, touch_file
++	config_rewind, private_dump, push_config, set_default, touch_file
+ } from 'wifi.common';
+ import * as netifd from 'wifi.netifd';
+ import * as iface from 'wifi.iface';
+@@ -448,32 +448,21 @@
+ 		return;
+ 	}
+ 
+-	let file = fs.open(path, 'w');
+-	if (!file) {
+-		warn(`Failed to open ${path}`);
+-		return;
+-	}
+-
+-	if (config.maclist)
+-		file.write(join('\n', config.maclist));
+-
+-	let macfile = fs.readfile(config.macfile);
+-	if (macfile)
+-		file.write(macfile);
+-	file.close();
++	let maclist = config.maclist ? join('\n', config.maclist) : '';
++	private_dump(path, maclist + (fs.readfile(config.macfile) ?? ''));
+ }
+ 
+ function iface_vlan(interface, config, vlans) {
+ 	let path = `/var/run/hostapd-${config.ifname}.vlan`;
+ 
+-	let file = fs.open(path, 'w');
++	let data = '';
+ 	for (let k, vlan in vlans)
+ 		if (vlan.config.name && vlan.config.vid) {
+ 			let ifname = `${config.ifname}-${vlan.config.name}`;
+-			file.write(`${vlan.config.vid} ${ifname}\n`);
++			data += `${vlan.config.vid} ${ifname}\n`;
+ 			netifd.set_vlan(interface, ifname, k);
+ 		}
+-	file.close();
++	private_dump(path, data);
+ 
+ 	set_default(config, 'vlan_file', path);
+ 	append_vars(config, [ 'vlan_file' ]);
+@@ -497,12 +486,10 @@
+ 	if (config[option] && user_entries == null)
+ 		return;
+ 
+-	let file = fs.open(path, 'w');
+-	if (length(user_entries))
+-		file.write(rtrim(user_entries, '\n') + '\n');
++	let data = length(user_entries) ? rtrim(user_entries, '\n') + '\n' : '';
+ 	for (let line in lines)
+-		file.write(line + '\n');
+-	file.close();
++		data += line + '\n';
++	private_dump(path, data);
+ 
+ 	config[option] = path;
+ }
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/common.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/common.uc
+@@ -160,9 +160,25 @@
+ 	append_raw('\n# ' + comment);
+ };
+ 
++export function private_dump(file, data) {
++	let groups = filter(split(fs.readfile('/etc/group') ?? '', '\n'), line => index(line,'network:')==0);
++	let gid = length(groups)==1 ? split(groups[0],':')[2] : '';
++	if (!match(gid ?? '',/^[0-9]+$/) || +gid <= 0) die('wireless network group');
++	let dir = fs.mkdtemp(file + '.XXXXXX');
++	if (!dir) die('wireless config directory');
++	let stage = dir + '/config', f = fs.open(stage, 'wx', 0600);
++	let written = f && f.write(data) == length(data);
++	let closed = f && f.close();
++	let ok = written && closed && fs.chown(stage, 0, +gid) &&
++		fs.chmod(stage, 0640) && fs.rename(stage, file);
++	if (!ok) fs.unlink(stage);
++	fs.rmdir(dir);
++	if (!ok) die('wireless config write');
++}
++
+ export function dump_config(file) {
+ 	if (file)
+-		fs.writefile(file, config_data);
++		private_dump(file, config_data);
+ 
+ 	return config_data;
+ };
+@@ -173,7 +189,7 @@
+ 	config_data += '}\n';
+ 
+ 	if (file)
+-		fs.writefile(file, config_data);
++		private_dump(file, config_data);
+ 
+ 	return config_data;
+ };

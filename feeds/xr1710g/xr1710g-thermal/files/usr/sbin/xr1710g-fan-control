@@ -1,0 +1,224 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import { dir, private_dir, now_ms, gate, load_state, save_state, clear_request, revision, floors, read_preset } from 'xr1710g.thermal-state';
+import { HW_AUTO, MANUAL, takeover, fallback } from 'xr1710g.fan-handover';
+
+// Factory balanced curve, including the original whole-degree rounding and falling hysteresis.
+const thresholds = [60, 68, 76, 83, 88], duties = [54, 69, 95, 199, 255];
+const required = ['cpu-thermal', 'mt7530_0:05', 'mt7530_0:08',
+	'mt7996_phy0.0', 'mt7996_phy0.1', 'mt7996_phy0.2', 'nct7802.temp1', 'nct7802.temp4'];
+// airoha_fan (patch 011) writes this marker after programming the Smart Fan IV curve.
+const curve_marker = '/var/run/xr1710g-fan-curve', retry_interval_ms = 30000;
+let step = 0, running = true, invalidate = true;
+// Last failed takeover (null after a verified takeover) and the next retry time.
+let handover = null, retry_at = 0;
+function number(path) {
+	let raw = fs.readfile(path, 64);
+	return raw != null && match(raw, /^(0|[1-9][0-9]{0,8})\n?$/) ? int(raw) : null;
+}
+
+function board_chip(p) {
+	if (!p || trim(fs.readfile(p + '/name') || '') != 'nct7802') return false;
+	return !!match(fs.realpath(p + '/device') ?? '', /^\/sys\/devices\/.+\/1fbf8000\.i2c0\/i2c-0\/0-002e$/);
+}
+
+function controller() {
+	let found = [];
+	for (let p in fs.glob('/sys/class/hwmon/hwmon*'))
+		if (board_chip(p)) push(found, fs.realpath(p));
+	return length(found) == 1 ? found[0] : null;
+}
+
+function sample(chip) {
+	let temps = {}, peak = null, invalid = false, temp2_fault = null;
+	function record(key, path, fault) {
+		let v = number(path);
+		if (fault || v == null || v < 10000 || v > 120000 || exists(temps, key)) {
+			temps[key] = null;
+			invalid = true;
+			return;
+		}
+		temps[key] = v;
+		if (peak == null || v > peak) peak = v;
+	}
+	for (let z in fs.glob('/sys/class/thermal/thermal_zone*')) {
+		let name = trim(fs.readfile(z + '/type') || '');
+		record(name, z + '/temp', false);
+	}
+	for (let h in fs.glob('/sys/class/hwmon/hwmon*')) {
+		let name = trim(fs.readfile(h + '/name') || '');
+		for (let p in fs.glob(h + '/temp*_input')) {
+			let m = match(p, /\/(temp[0-9]+)_input$/);
+			if (!m) continue;
+			let channel = m[1], fp = h + '/' + channel + '_fault';
+			let board = name == 'nct7802';
+			if (board && fs.realpath(h) != chip) continue;
+			let flag = (fs.stat(fp) || (board && (channel == 'temp1' || channel == 'temp2')))
+				? number(fp) : 0;
+			if (board && channel == 'temp2') {
+				temp2_fault = flag;
+				if (flag === 1) continue; // documented disconnected input, even if its raw value looks normal
+			}
+			let key = board || channel != 'temp1' ? name + '.' + channel : name;
+			record(key, p, flag !== 0);
+		}
+	}
+	for (let key in required)
+		if (temps[key] == null) { temps[key] = null; invalid = true; }
+	let rpm = chip ? number(chip + '/fan1_input') : null;
+	return { temperatures_mc: temps, max_mc: peak, temp2_fault, rpm,
+		reason: !chip ? 'controller_unavailable' : invalid ? 'sensor_fault' :
+			rpm == null ? 'tach_unavailable' : rpm == 0 ? 'fan_stalled' : null };
+}
+
+// r+ cannot create a missing sysfs attribute. Callers verify by independent reads.
+function raw_write(path, value) {
+	let f = fs.open(path, 'r+');
+	if (!f) return false;
+	let raw = value + '\n', ok = f.write(raw) === length(raw) && f.flush();
+	let closed = f.close();
+	return ok && closed;
+}
+
+function set_value(chip, attr, value) {
+	return raw_write(chip + '/' + attr, value) && number(chip + '/' + attr) === value;
+}
+
+function sysfs(chip) {
+	return { read: (attr) => number(chip + '/' + attr), write: (attr, value) => raw_write(chip + '/' + attr, value),
+		curve: () => trim(fs.readfile(curve_marker, 16) ?? '') };
+}
+
+function failed(result) {
+	if (handover?.stage !== result.stage)
+		warn(sprintf('fan takeover failed at %s (pwm1_enable=%J pwm1=%J rpm=%J), Smart Fan IV retained=%J\n',
+			result.stage, result.pwm_enable, result.pwm, result.rpm, result.restored));
+	handover = result;
+	retry_at = (now_ms() ?? 0) + retry_interval_ms;
+	return false;
+}
+
+// One PWM owner at a time: Smart Fan IV until a verified takeover, then this daemon.
+function drive(chip, pwm, force) {
+	if (!board_chip(chip)) return false;
+	let io = sysfs(chip);
+	if (number(chip + '/pwm1_enable') !== MANUAL) {
+		// Between retries the verified hardware curve keeps running untouched.
+		if (handover && !force && (now_ms() ?? 0) < retry_at) return false;
+		let r = takeover(io);
+		if (!r.ok) return failed(r);
+		handover = null;
+	}
+	if (set_value(chip, 'pwm1', pwm)) return true;
+	// Never keep a manual duty that could not be verified: return to Smart Fan IV.
+	return failed(fallback(io, 'set_duty'));
+}
+
+function curve_state() {
+	let raw = trim(fs.readfile(curve_marker, 16) ?? '');
+	return raw == 'ok' || raw == 'failed' ? raw : 'missing';
+}
+
+function tick(s, chip, startup) {
+	let obs = sample(chip), now = now_ms();
+	let deg = obs.max_mc == null ? null : int((obs.max_mc + 500) / 1000);
+	let target = 0;
+	for (let i = 1; i < length(duties); i++)
+		if (deg != null && deg >= thresholds[i]) target = i;
+	if (target >= step || (deg != null && deg <= thresholds[step] - 3)) step = target;
+	if (!obs.reason && deg >= 88) obs.reason = 'overheat';
+	if (now == null) obs.reason = 'clock_unavailable';
+	if (!obs.reason && startup) obs.reason = 'startup';
+	if (!obs.reason && invalidate) obs.reason = 'state_recovery';
+	if (s.requested_pwm != null && (obs.reason || invalidate || type(s.requested_pwm) != 'int' ||
+	    s.requested_pwm < 54 || s.requested_pwm > 255 || type(s.until_ms) != 'int' ||
+	    now >= s.until_ms || s.until_ms - now > 300000)) {
+		clear_request(s);
+		s.sequence++;
+	}
+	let preset = read_preset();
+	if (!preset) obs.reason = 'preset_unavailable';
+	obs.preset = preset;
+	let pwm = floors[preset] ?? 255;
+	if (duties[step] > pwm) pwm = duties[step];
+	if (s.requested_pwm != null && s.requested_pwm > pwm) pwm = s.requested_pwm;
+	if (obs.reason) { pwm = 255; step = 4; }
+	let applied = drive(chip, pwm);
+	obs.pwm = chip ? number(chip + '/pwm1') : null;
+	obs.pwm_enable = chip ? number(chip + '/pwm1_enable') : null;
+	if (!applied || obs.pwm !== pwm || obs.pwm_enable !== MANUAL) {
+		if (chip) obs.reason = 'control_io';
+		if (s.requested_pwm != null) { clear_request(s); s.sequence++; }
+		pwm = 255;
+		step = 4;
+		// Still in manual mode: insist on full duty (drive falls back to Smart Fan IV on failure).
+		if (obs.pwm_enable === MANUAL) drive(chip, pwm, true);
+		obs.pwm = chip ? number(chip + '/pwm1') : null;
+		obs.pwm_enable = chip ? number(chip + '/pwm1_enable') : null;
+	}
+	obs.handover = handover ? { stage: handover.stage, restored: handover.restored,
+		pwm_enable: handover.pwm_enable, pwm: handover.pwm, rpm: handover.rpm } : null;
+	obs.curve = curve_state();
+	// hardware_auto: takeover failed and the chip's own Smart Fan IV curve, verified
+	// at boot (marker "ok"), is in control. Mode 2 with a failed or missing curve
+	// marker is not called safe: the curve points may be the chip's defaults.
+	obs.mode = obs.reason == 'control_io' && obs.pwm_enable === HW_AUTO ?
+		(obs.curve == 'ok' ? 'hardware_auto' : 'hardware_unconfirmed') :
+		obs.reason ? 'protection' : s.requested_pwm == null ? 'auto' : 'manual';
+	obs.target_pwm = pwm;
+	obs.verified = applied && obs.pwm === pwm && obs.pwm_enable === 1;
+	obs.revision = revision(s);
+	s.sample = obs;
+	s.sampled_ms = now;
+	invalidate = !save_state(s);
+	if (invalidate) drive(chip, 255, true);
+}
+
+function run() {
+	if (!private_dir(true)) return 1;
+	let g = gate();
+	let owner = fs.open(dir + '/owner', 'a', 0600);
+	if (!owner || !owner.lock('xn')) return 1;
+	if (!g) { drive(controller(), 255, true); return 1; }
+	let id = trim(fs.readfile('/proc/sys/kernel/random/uuid') || '');
+	if (!match(id, /^[0-9a-f-]{36}$/)) { drive(controller(), 255, true); return 1; }
+	// Never race airoha_fan while it programs the Smart Fan IV curve (at most 30 s).
+	for (let i = 0; i < 300 && curve_state() == 'missing'; i++) sleep(100);
+	let s = { instance: id, sequence: 0, requested_pwm: null, until_ms: null };
+	signal('TERM', () => { running = false; });
+	signal('INT', () => { running = false; });
+	try {
+		let chip = controller();
+		drive(chip, 255, true);
+		tick(s, chip, true);
+		g.close();
+		while (running) {
+			let delay = 1000;
+			if (s.until_ms != null) {
+				let remaining = s.until_ms - now_ms();
+				if (remaining < delay) delay = remaining > 0 ? remaining : 1;
+			}
+			sleep(delay);
+			if (!running) break;
+			chip = controller();
+			g = gate();
+			if (!g) { drive(chip, 255, true); invalidate = true; continue; }
+			let stored = load_state();
+			if (stored?.instance === id && type(stored.sequence) == 'int')
+				s = stored;
+			else invalidate = true;
+			tick(s, chip, false);
+			g.close();
+		}
+	} catch (e) {
+		warn('fan control failed: ', e, '\n');
+	}
+	if (!drive(controller(), 255, true)) {
+		warn('fan exit: full duty could not be confirmed\n');
+		return 1;
+	}
+	return running ? 1 : 0;
+}
+
+exit(length(ARGV) == 1 && ARGV[0] == 'run' ? run() : 2);

@@ -1,0 +1,215 @@
+#!/bin/sh /etc/rc.common
+
+START=15
+
+extra_command "compact" "Trigger compaction for all zram swap devices"
+extra_command "status" "Print out information & statistics about zram swap devices"
+
+ram_getsize()
+{
+	local line
+
+	while read line; do case "$line" in MemTotal:*) set $line; echo "$2"; break ;; esac; done </proc/meminfo
+}
+
+zram_getsize()	# in megabytes
+{
+	local zram_size="$( uci -q get system.@system[0].zram_size_mb )"
+	local ram_size="$( ram_getsize )"
+
+	if [ -z "$zram_size" ]; then
+		# e.g. 6mb for 16mb-routers or 61mb for 128mb-routers
+		echo $(( ram_size / 2048 ))
+	else
+		echo "$zram_size"
+	fi
+}
+
+zram_dev()
+{
+	local idx="$1"
+	echo "/dev/zram${idx:-0}"
+}
+
+zram_reset()
+{
+	local dev="$1"
+	local message="$2"
+	local proc_entry="/sys/block/$( basename "$dev" )/reset"
+
+	logger -s -t zram_reset -p daemon.debug "$message via $proc_entry"
+	echo "1" >"$proc_entry"
+}
+
+zram_getdev()
+{
+	local idx size
+	size=$(cat /sys/block/zram0/disksize) || return 1
+	if [ "$size" = 0 ]; then
+		zram_dev 0
+	else
+		idx=$(cat /sys/class/zram-control/hot_add) || return 1
+		case "$idx" in ''|*[!0-9]*) return 1 ;; esac
+		zram_dev "$idx"
+	fi
+}
+
+zram_comp_algo()
+{
+	local dev="$1"
+	local zram_comp_algo="$( uci -q get system.@system[0].zram_comp_algo )"
+
+	if [ -z "$zram_comp_algo" ]; then
+		# default to lzo, which is always available
+		zram_comp_algo="lzo"
+	fi
+
+	case "$zram_comp_algo" in *[!a-zA-Z0-9_-]*) return 1 ;; esac
+	if tr ' []' '\n' <"/sys/block/$(basename "$dev")/comp_algorithm" | grep -Fxq -- "$zram_comp_algo"; then
+		logger -s -t zram_comp_algo -p daemon.debug "set compression algorithm '$zram_comp_algo' for zram '$dev'"
+		echo "$zram_comp_algo" > "/sys/block/$( basename $dev )/comp_algorithm"
+	else
+		logger -s -t zram_comp_algo -p daemon.debug "compression algorithm '$zram_comp_algo' is not supported for '$dev'"
+	fi
+}
+
+#print various stats info about zram swap device
+zram_stats()
+{
+	local zdev="/sys/block/$( basename "$1" )"
+
+	printf "\nGathering stats info for zram device \"$( basename "$1" )\"\n\n"
+
+	printf "ZRAM\n----\n"
+	printf "%-25s - %s\n" "Block device" $zdev
+	awk '{ printf "%-25s - %d MiB\n", "Device size", $1/1024/1024 }' <$zdev/disksize
+	printf "%-25s - %s\n" "Compression algo" "$(cat $zdev/comp_algorithm)"
+
+	awk 'BEGIN { fmt = "%-25s - %.2f %s\n"
+		fmt2 = "%-25s - %d\n"
+		print "\nDATA\n----" }
+		{ printf fmt, "Original data size", $1/1024/1024, "MiB"
+		printf fmt, "Compressed data size", $2/1024/1024, "MiB"
+		printf fmt, "Compress ratio", ($2 ? $1/$2 : 0), ""
+		print "\nMEMORY\n------"
+		printf fmt, "Memory used, total", $3/1024/1024, "MiB"
+		printf fmt, "Allocator overhead", ($3-$2)/1024/1024, "MiB"
+		printf fmt, "Allocator efficiency", ($3 ? $2/$3*100 : 0), "%"
+		printf fmt, "Maximum memory ever used", $5/1024/1024, "MiB"
+		printf fmt, "Memory limit", $4/1024/1024, "MiB"
+		print "\nPAGES\n-----"
+		printf fmt2, "Same pages count", $6
+		printf fmt2, "Pages compacted", $7 }' <$zdev/mm_stat
+
+	awk '{ printf "%-25s - %d\n", "Free pages discarded", $4 }' <$zdev/io_stat
+}
+
+zram_compact()
+{
+	# compact zram device (reduce memory allocation overhead)
+	local zdev="/sys/block/$( basename "$1" )"
+
+	local old_mem_used=$(awk '{print $3}' <$zdev/mm_stat)
+	local old_overhead=$(awk '{print $3-$2}' <$zdev/mm_stat)
+
+	echo 1 > $zdev/compact
+
+	# If not running interactively, than just return
+	[ -z "$PS1" ] && return 0
+
+	echo ""
+	echo "Compacting zram device $zdev"
+	awk -v old_mem="$old_mem_used" -v ovr="$old_overhead" 'BEGIN { fmt = "%-25s - %.1f %s\n" }
+		{ printf fmt, "Memory usage reduced by ", (old_mem-$3)/1024/1024, "MiB"
+		printf fmt, "Overhead reduced by", (ovr-($3-$2))/ovr*100, "%" }' <$zdev/mm_stat
+}
+
+swap_devices()
+{
+	awk '$1 ~ /^\/dev\/zram[0-9]+$/ {print $1}' /proc/swaps
+}
+
+release_device()
+{
+	local dev="$1" idx="${1#/dev/zram}"
+	zram_reset "$dev" "claiming memory back" || return 1
+	[ "$idx" = 0 ] || echo "$idx" >/sys/class/zram-control/hot_remove
+}
+
+start_locked()
+{
+	[ -e /proc/swaps ] || {
+		logger -s -t zram_start -p daemon.crit "kernel doesn't support swap"
+		return 1
+	}
+
+	local active
+	active=$(swap_devices) || return 1
+	if [ -n "$active" ]; then
+		logger -s -t zram_start -p daemon.notice "zram swap is already mounted"
+		return 1
+	fi
+
+	local zram_size="$( zram_getsize )"
+	local zram_priority="$( uci -q get system.@system[0].zram_priority )"
+
+	if [ -z "$zram_priority" ]; then
+		zram_priority="100"
+	fi
+	# Validate decimal UCI inputs before allocating any device or doing shell arithmetic.
+	case "$zram_size" in ''|0*|*[!0-9]*|?????????????*) return 1 ;; esac
+	case "$zram_priority" in *[!0-9]*|??????*) return 1 ;; esac
+	[ "$zram_priority" -le 32767 ] || return 1
+	local zram_dev
+	zram_dev=$(zram_getdev) || return 1
+	[ -b "$zram_dev" ] || {
+		logger -s -t zram_start -p daemon.crit "[ERROR] device '$zram_dev' not found"
+		[ "$zram_dev" = /dev/zram0 ] || release_device "$zram_dev"
+		return 1
+	}
+
+	logger -s -t zram_start -p daemon.debug "activating '$zram_dev' for swapping ($zram_size MiB)"
+
+	if zram_comp_algo "$zram_dev" &&
+		echo $(( zram_size * 1024 * 1024 )) >"/sys/block/$(basename "$zram_dev")/disksize" &&
+		/bin/busybox mkswap "$zram_dev" &&
+		/bin/busybox swapon -d -p "$zram_priority" "$zram_dev"; then
+		return 0
+	fi
+	release_device "$zram_dev"
+	return 1
+}
+
+stop_locked()
+{
+	local dev active failed=0
+	active=$(swap_devices) || return 1
+	for dev in $active; do
+		/bin/busybox swapoff "$dev" && release_device "$dev" || failed=1
+	done
+	return "$failed"
+}
+
+start() (
+	flock -n 9 && start_locked
+) 9>/var/run/zram-init.lock
+
+stop() (
+	flock -n 9 && stop_locked
+) 9>/var/run/zram-init.lock
+
+# show memory stats for all zram swaps
+status()
+{
+	for zram_dev in $(swap_devices); do {
+		zram_stats "$zram_dev"
+	} done
+}
+
+# trigger compaction for all zram swaps
+compact()
+{
+	for zram_dev in $(swap_devices); do {
+		zram_compact "$zram_dev"
+	} done
+}

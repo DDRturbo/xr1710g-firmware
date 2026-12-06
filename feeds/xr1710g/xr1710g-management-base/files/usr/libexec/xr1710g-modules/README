@@ -1,0 +1,4 @@
+Reserved root-owned directory for optional offline-signed local extension modules.
+See docs/EXTENSION-CONTRACT.md for the lifecycle hooks, trust verification,
+state markers (extension-installed / /etc/xr1710g/extension-active /
+/etc/xr1710g/extension.d/*.json), and upgrade/mesh exclusivity rules.

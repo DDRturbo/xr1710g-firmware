@@ -1,0 +1,138 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import { zram, sample, difference } from 'xr1710g.system-samples';
+
+import {timeAPI} from 'xr1710g.api-time';
+const bound = { binding:'' }, ticket = { binding:'', id:'' };
+import {telemetry} from 'xr1710g.telemetry';
+import {logAPI} from 'xr1710g.api-log';
+const methods = {
+	telemetry:{},log:{},time_status:{},time_set:{zonename:'',ntp_enabled:true,servers:[]},zram_status:{}, diag_start:{binding:'', kind:''}, diag_poll:ticket, diag_cancel:ticket,
+	reboot_prepare:bound, reboot_confirm:ticket, poweroff_prepare:bound, poweroff_confirm:ticket,
+	power_receipt:ticket
+};
+const dir = '/tmp/xr1710g-system';
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function error(code) { return { ok:false, error:code }; }
+function kernel_id(name) {
+	let value = trim(fs.readfile('/proc/sys/kernel/random/' + name, 64) || '');
+	if (!match(value, uuid)) die('identity_unavailable');
+	return value;
+}
+function load(slot) {
+	let p = dir + '/' + slot, raw = fs.readfile(p, 4097);
+	if (raw == null && fs.error() == 'No such file or directory') return null;
+	if (!raw || length(raw) > 4096) die('state_io');
+	let record;
+	try { record = json(raw); } catch (e) { die('state_io'); }
+	if (type(record) != 'object' || !match(record.boot || '', uuid) ||
+	    !match(record.id || '', uuid) || !match(record.binding || '', /^[0-9a-f]{64}$/) ||
+	    type(record.started) != 'int' || type(record.phase) != 'string') die('state_io');
+	return record;
+}
+function save(slot, record) {
+	let p = dir + '/' + slot, raw = sprintf('%J', record);
+	let f = fs.open(p+'.new', 'w', 0600);
+	if (!f || f.write(raw) !== length(raw) || !f.close() || !fs.rename(p+'.new',p)) die('state_io');
+}
+function receipt(r) {
+	let out = { ok:true, id:r.id, phase:r.phase, kind:r.kind };
+	if (r.result != null) out.result = r.result;
+	return out;
+}
+function diagnostics(method, q, r, boot, now) {
+	let elapsed = r ? now - r.started : null;
+	if (r && r.phase == 'sampling' && (elapsed >= 8000 || elapsed < 0)) {
+		r.phase = 'timed_out';
+		save('diag',r);
+	}
+	if (method == 'diag_start') {
+		if (r && r.phase == 'sampling')
+			return r.binding == q.binding && r.kind == q.kind ? receipt(r) : error('busy');
+		r = { boot, id:kernel_id('uuid'), binding:q.binding, kind:q.kind, started:now,
+			phase:'sampling', first:sample(q.kind) };
+	} else {
+		if (!r || r.id != q.id || r.binding != q.binding) return error('unknown_ticket');
+		if (r.phase != 'sampling') return receipt(r);
+		if (method == 'diag_cancel') r.phase = 'cancelled';
+		else if (elapsed < 2000) return receipt(r);
+		else {
+			try {
+				r.result = difference(r.first, sample(r.kind));
+				r.result.elapsed_ms = elapsed;
+				r.phase = 'complete';
+			} catch (e) { r.phase = 'sample_unavailable'; }
+		}
+	}
+	save('diag', r);
+	return receipt(r);
+}
+function power(method, q, r, boot, now) {
+	let kind = split(method, '_')[0];
+	if (r && r.phase == 'prepared' && (now < r.started || now - r.started >= 30000)) {
+		r.phase = 'expired';
+		save('power',r);
+	}
+	if (method == 'power_receipt') {
+		if (!r || r.id != q.id || r.binding != q.binding) return error('unknown_ticket');
+		return receipt(r);
+	}
+	if (match(method, /_prepare$/)) {
+		if (r && r.phase != 'expired')
+			return r.binding == q.binding && r.kind == kind ? receipt(r) : error('busy');
+		r = { boot, id:kernel_id('uuid'), kind, binding:q.binding, started:now, phase:'prepared' };
+		save('power',r);
+		return receipt(r);
+	}
+	if (!r || r.id != q.id || r.kind != kind || r.binding != q.binding) return error('unknown_ticket');
+	if (r.phase != 'prepared') return receipt(r);
+	// Consume before dispatch. A lost caller or interrupted process cannot replay the action.
+	r.phase = 'dispatch_uncertain';
+	save('power',r);
+	let rc = system([kind == 'poweroff' ? '/sbin/poweroff' : '/sbin/reboot']);
+	// Once exec has been attempted, even an abnormal exit may follow delivery to PID 1.
+	if (rc === 0) r.phase = 'submitted';
+	save('power',r);
+	return receipt(r);
+}
+
+function call(method,q) {
+ if(method=='telemetry'){if(length(keys(q)))die('invalid_argument');return telemetry();}
+ if(method=='log'){if(type(q)!='object' || length(keys(q)))die('invalid_argument');return logAPI();}
+	if(method=='time_status' || method=='time_set')return timeAPI(method,q);
+	let schema = methods[method];
+	if (type(q) != 'object' || length(keys(q)) != length(keys(schema))) return error('invalid_argument');
+	for (let k in schema) {
+		if (type(q[k]) != 'string' ||
+		    (k == 'binding' && (length(q[k]) != 64 || !match(q[k], /^[0-9a-f]{64}$/))) ||
+		    (k == 'id' && (length(q[k]) != 36 || !match(q[k], uuid))) ||
+		    (k == 'kind' && q[k] != 'cpu_ticks' && q[k] != 'lan_counters')) return error('invalid_argument');
+	}
+	if (method == 'zram_status') return zram();
+	let diag = match(method, /^diag_/), slot = diag ? 'diag' : 'power';
+	// Queries never create state: without a lock file no ticket was ever issued.
+	if ((method == 'diag_poll' || method == 'power_receipt') && !fs.lstat(dir + '/' + slot + '.lock'))
+		return error('unknown_ticket');
+	fs.mkdir(dir, 0700);
+	let s = fs.lstat(dir);
+	if (s?.type != 'directory' || s.uid != 0 || s.gid != 0 || s.mode != 0700) return error('state_io');
+	let gate = fs.open(dir + '/' + slot + '.lock', 'a', 0600);
+	if (!gate) return error('state_io');
+	if (!gate.lock('xn')) return error('busy');
+	let boot = kernel_id('boot_id'), t = clock(true);
+	if (!t) return error('unavailable');
+	let now = t[0] * 1000 + int(t[1]/1000000), r = load(slot);
+	if (r && r.boot != boot) r = null;
+	return diag ? diagnostics(method,q,r,boot,now) : power(method,q,r,boot,now);
+}
+if (length(ARGV) == 1 && ARGV[0] == 'list') { printf('%J\n', methods); exit(0); }
+if (length(ARGV) != 2 || ARGV[0] != 'call' || !exists(methods,ARGV[1])) exit(1);
+// 8 KiB: time_set carries up to 8 NTP host names.
+let raw = fs.stdin.read(8193), q;
+try { if (raw && length(raw) <= 8192) q = json(raw); } catch (e) {}
+let result;
+try { result = call(ARGV[1], q); }
+catch (e) { let code=''+e;result=error(match(code,/^[a-z_]+$/)?code:'unavailable'); }
+printf('%J\n',result);

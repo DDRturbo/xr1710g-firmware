@@ -1,0 +1,8 @@
+#!/usr/bin/ucode
+import * as fs from 'fs';
+const ops={status:{},enable:{},disable:{}};
+if (ARGV[0]=='list') { printf('%J\n',ops); exit(0); }
+if (length(ARGV)!=2 || ARGV[0]!='call' || !exists(ops,ARGV[1])) exit(1);
+let q=json(fs.stdin.read(256));
+if (type(q)!='object' || length(keys(q))) { print('{"ok":false,"error":"invalid_request"}\n'); exit(0); }
+system(['/usr/sbin/xr1710g-webctl',ARGV[1]]);

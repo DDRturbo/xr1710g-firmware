@@ -1,0 +1,15 @@
+/etc/ppp/xrwan.options
+/etc/xr1710g/network-routed.nft
+/etc/xr1710g/thermal-preset
+/etc/xr1710g/firmware-prefs.json
+/etc/xr1710g/ota-notifications
+/etc/xr1710g/fan-preset
+/etc/xr1710g/management.nft
+/etc/xrmesh/
+/etc/xrmesh-controller/
+/etc/xrmesh-commission/
+/etc/xr1710g/mesh-peer.pem
+/etc/xrmesh-switch/profile-node
+/etc/xrmesh-switch/profile-gateway
+/etc/xr1710g-recovery-recipient.pem
+/etc/xr1710g-recovery-preview.pub

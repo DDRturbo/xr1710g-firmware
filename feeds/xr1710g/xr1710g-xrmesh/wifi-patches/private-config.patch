@@ -1,0 +1,33 @@
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/common.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/common.uc
+@@ -160,9 +160,20 @@
+ 	append_raw('\n# ' + comment);
+ };
+ 
++// Generated BSS and station files contain SAE passwords and FT key material.
++function private_dump(file) {
++	let dir = fs.mkdtemp(file + '.XXXXXX');
++	if (!dir) die('wireless config directory');
++	let path = dir + '/config', f = fs.open(path, 'wx', 0600);
++	let ok = f && f.write(config_data) == length(config_data) && f.close() && fs.rename(path, file);
++	fs.unlink(path);
++	fs.rmdir(dir);
++	if (!ok) die('wireless config write');
++}
++
+ export function dump_config(file) {
+ 	if (file)
+-		fs.writefile(file, config_data);
++		private_dump(file);
+ 
+ 	return config_data;
+ };
+@@ -173,7 +184,7 @@
+ 	config_data += '}\n';
+ 
+ 	if (file)
+-		fs.writefile(file, config_data);
++		private_dump(file);
+ 
+ 	return config_data;
+ };

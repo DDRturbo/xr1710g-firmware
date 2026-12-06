@@ -1,0 +1,10 @@
+# A PHY can register after uci-defaults ran. Reuse the same guarded factory
+# template while first-time setup is pending and the original hook needs a retry.
+if [ "$ACTION" = add ] && [ -f /etc/xr1710g/oobe-pending ] &&
+   [ ! -e /etc/xr1710g/oobe-completed ] && [ -f /etc/uci-defaults/99-xr1710g-oobe ]; then
+	before=$(sha256sum /etc/config/wireless 2>/dev/null || :)
+	if /usr/share/xr1710g/t6-api-2/factory-wifi-defaults.uc &&
+	   [ "$(sha256sum /etc/config/wireless 2>/dev/null)" != "$before" ]; then
+		/sbin/wifi reload
+	fi
+fi

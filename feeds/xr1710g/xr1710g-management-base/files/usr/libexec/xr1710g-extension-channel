@@ -1,0 +1,65 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+
+// Bind the request to the connected Dropbear child and to the ingress bridge port.
+// SSH_CONNECTION supplies candidate endpoints only. The kernel proves the socket.
+function endpoint(ip, port, family) {
+    let bytes = iptoarr(ip);
+    if (!bytes || (family == 'tcp' && length(bytes) != 4)) return null;
+    if (family == 'tcp6' && length(bytes) == 4)
+        bytes = [0,0,0,0,0,0,0,0,0,0,255,255,...bytes];
+    let word = '';
+    for (let i=0; i<length(bytes); i+=4)
+        word += sprintf('%02X%02X%02X%02X', bytes[i+3], bytes[i+2], bytes[i+1], bytes[i]);
+    return word + sprintf(':%04X', +port);
+}
+function session(ip) {
+    let pid = int(split(fs.readfile('/proc/self/stat'), ' ')[0]);
+    for (let depth=0; depth<20 && pid>1; depth++) {
+        let path = '/proc/'+pid;
+        if (fs.realpath(path+'/exe') == '/usr/sbin/dropbear') {
+            let sockets = {};
+            for (let fd in fs.glob(path+'/fd/*')) {
+                let m = match(fs.readlink(fd) ?? '', /^socket:\[([0-9]+)\]$/);
+                if (m) sockets[m[1]] = true;
+            }
+            for (let family in ['tcp','tcp6']) {
+                let local = endpoint(ip[2], ip[3], family), peer = endpoint(ip[0], ip[1], family);
+                for (let row in split(fs.readfile('/proc/net/'+family,1048576) ?? '', '\n')) {
+                    let col = split(trim(row), /[ \t]+/);
+                    if (col[3]=='01' && col[1]==local && col[2]==peer && sockets[col[9]]) return true;
+                }
+            }
+            return false;
+        }
+        let parent = match(fs.readfile(path+'/status') ?? '', /\nPPid:\s*([0-9]+)/);
+        if (!parent) return false;
+        pid = int(parent[1]);
+    }
+    return false;
+}
+function wired(peer) {
+    let addr = arrtoip(iptoarr(peer)), port = fs.readfile('/sys/class/net/br-lan/brif/lan2/port_no');
+    if (!port || !addr || !match(addr,/^[0-9a-fA-F:.]+$/)) return false;
+    let pipe = fs.popen('/sbin/ip -j neigh show to '+addr+' dev br-lan', 'r');
+    let raw = pipe?.read(4096);
+    if (!raw || pipe.close() || length(raw)>=4096) return false;
+    let rows = json(raw), mac = rows?.[0]?.lladdr;
+    if (length(rows)!=1 || !match(mac ?? '', /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) return false;
+    let data = fs.readfile('/sys/class/net/br-lan/brforward',1048576), found=false;
+    if (!data || length(data)%16 || length(data)>=1048576) return false;
+    let expected=hex(trim(port));
+    for (let i=0;i<length(data);i+=16) {
+        let actual=[];
+        for(let j=0;j<6;j++) push(actual,sprintf('%02x',ord(substr(data,i+j,1))));
+        if(join(':',actual)!=mac || ord(substr(data,i+7,1))) continue;
+        if((ord(substr(data,i+6,1)) + 256*ord(substr(data,i+12,1)))!=expected) return false;
+        found=true;
+    }
+    return found;
+}
+let args=split(getenv('SSH_CONNECTION') ?? '', ' ');
+if (length(args)!=4 || !iptoarr(args[0]) || !iptoarr(args[2]) ||
+    !match(args[1],/^[0-9]{1,5}$/) || !match(args[3],/^[0-9]{1,5}$/) ||
+    !session(args) || !wired(args[0])) exit(1);

@@ -1,0 +1,11 @@
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
+@@ -103,7 +103,7 @@
+ 		if (config.encryption && config.encryption != 'none')
+ 			config.key_mgmt = 'SAE';
+ 
+-		config.ieee80211w = null;
++		config.ieee80211w = config.auth_type == 'sae' ? 2 : null;
+ 		break;
+ 	}
+ 

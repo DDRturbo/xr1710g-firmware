@@ -1,0 +1,28 @@
+Subject: [PATCH] uhttpd: set the XR1710G static response policy on 200 and 304
+
+The management UI serves scripts and styles from the local document root.
+Apply the same policy to validated cached responses. API headers are set
+by the existing ucode handler. Revert by dropping this single patch.
+
+diff --git a/package/network/services/uhttpd/patches/100-xr1710g-static-security-headers.patch b/package/network/services/uhttpd/patches/100-xr1710g-static-security-headers.patch
+new file mode 100644
+--- /dev/null
++++ b/package/network/services/uhttpd/patches/100-xr1710g-static-security-headers.patch
+@@ -0,0 +1,17 @@
++--- a/file.c
+++++ b/file.c
++@@ -352,6 +352,14 @@ static void uh_file_response_ok_hdrs(struct client *cl, struct stat *s)
++ {
++ 	char buf[128];
++ 
+++	ustream_printf(cl->us,
+++		"Content-Security-Policy: default-src 'self'; script-src 'self'; "
+++		"script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; "
+++		"img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+++		"frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n"
+++		"X-Content-Type-Options: nosniff\r\n"
+++		"X-Frame-Options: DENY\r\n"
+++		"Referrer-Policy: no-referrer\r\n");
++ 	if (s) {
++ 		ustream_printf(cl->us, "ETag: %s\r\n", uh_file_mktag(s, buf, sizeof(buf)));
++ 		ustream_printf(cl->us, "Last-Modified: %s\r\n",

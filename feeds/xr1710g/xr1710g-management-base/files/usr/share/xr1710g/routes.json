@@ -1,0 +1,93 @@
+{
+  "flowsense": [
+    "status"
+  ],
+  "extension": [
+    "status"
+  ],
+  "mesh": [
+    "status",
+    "role",
+    "inventory",
+    "set_role",
+    "approve",
+    "remove"
+  ],
+  "network": [
+    "status",
+    "devices",
+    "traffic",
+    "wifi_status",
+    "wifi_advanced_status",
+    "wifi",
+    "wifi_advanced_set",
+    "preview",
+    "apply",
+    "confirm",
+    "cancel",
+    "wps_status",
+    "wps_start",
+    "wps_stop",
+    "wan_detect"
+  ],
+  "recovery": [
+    "status",
+    "reset_check",
+    "factory_reset",
+    "export",
+    "import_check",
+    "import_apply"
+  ],
+  "system": [
+    "zram_status",
+    "time_status",
+    "diag_poll",
+    "power_receipt",
+    "time_set",
+    "diag_start",
+    "diag_cancel",
+    "reboot_prepare",
+    "reboot_confirm",
+    "poweroff_prepare",
+    "poweroff_confirm",
+    "telemetry",
+    "log"
+  ],
+  "thermal": [
+    "status",
+    "preset"
+  ],
+  "web": [
+    "status",
+    "disable",
+    "enable"
+  ],
+  "ssh": [
+    "status",
+    "config",
+    "key_add",
+    "key_delete",
+    "web_ingress"
+  ],
+  "firmware": [
+    "status",
+    "check_ota",
+    "download_ota",
+    "verify_staged",
+    "apply",
+    "set_auto_check"
+  ],
+  "auth": [
+    "change_password"
+  ],
+  "diag": [
+    "ping",
+    "traceroute",
+    "iperf_status",
+    "iperf_start",
+    "iperf_stop",
+    "speedtest_status",
+    "speedtest_start",
+    "speedtest_cancel"
+  ]
+}

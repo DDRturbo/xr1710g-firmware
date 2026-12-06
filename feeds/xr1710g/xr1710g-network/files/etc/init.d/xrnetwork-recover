@@ -1,0 +1,6 @@
+#!/bin/sh /etc/rc.common
+START=09
+boot() {
+    [ -e /etc/xr1710g/network-rollback/meta ] || [ -e /etc/xr1710g/network-rollback/trial ] || return 0
+    /usr/libexec/rpcd/xr1710g.network boot-restore
+}

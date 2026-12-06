@@ -1,0 +1,20 @@
+#!/bin/sh
+# Run after the T4 wired management firewall and offload defaults are installed.
+set -eu
+[ "$(cat /tmp/sysinfo/board_name)" = gemtek,xr1710g-ubi ] || exit 1
+dir=/etc/xr1710g
+umask 077
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+for file in oobe-pending oobe-completed web-username; do
+    [ ! -L "$dir/$file" ] && { [ ! -e "$dir/$file" ] || [ -f "$dir/$file" ]; } || exit 1
+done
+if [ ! -e "$dir/oobe-completed" ] && grep -q '^root::' /etc/shadow; then
+    tmp=$(mktemp "$dir/.oobe.XXXXXX") || exit 1
+    printf 't7\n' >"$tmp" && mv -f "$tmp" "$dir/oobe-pending" || { rm -f "$tmp"; exit 1; }
+    /usr/share/xr1710g/t6-api-2/factory-wifi-defaults.uc
+elif [ ! -e "$dir/web-username" ] && ! grep -q '^root::' /etc/shadow &&
+     ! grep -qx t7 "$dir/oobe-completed" 2>/dev/null; then
+    # Existing T4/T6 installations authenticated the single rpcd identity "admin".
+    printf '%s\n' admin >"$dir/web-username"
+    chmod 0600 "$dir/web-username"
+fi

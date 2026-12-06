@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+ list) printf '%s\n' '{"status":{},"config":{"enabled":true,"port":22,"interface":"","password_auth":false},"key_add":{"public_key":""},"key_delete":{"id":""},"web_ingress":{"web_ingress":""}}' ;;
+ call) exec /usr/sbin/xr1710g-webctl api ssh "$2" ;;
+ *) exit 1 ;;
+esac

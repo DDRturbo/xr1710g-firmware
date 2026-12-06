@@ -1,0 +1,7 @@
+#!/bin/sh
+# netifd generates radio sections when hardware is enumerated.
+if [ ! -e /etc/config/wireless ]; then
+	umask 077
+	: > /etc/config/wireless
+fi
+chmod 0600 /etc/config/wireless

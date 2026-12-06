@@ -1,0 +1,14 @@
+destroy table bridge xr1710g_management
+table bridge xr1710g_management {
+ chain wired_input {
+ type filter hook input priority filter - 1; policy accept;
+ iifname != "lan2" ether type { ip, ip6 } meta l4proto tcp th dport 22 drop
+ }
+}
+destroy table inet xr1710g_management
+table inet xr1710g_management {
+ chain local_input {
+ type filter hook input priority filter - 1; policy accept;
+ iifname != { "lo", "br-lan" } tcp dport { 22, 443 } drop
+ }
+}

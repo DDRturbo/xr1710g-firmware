@@ -1,0 +1,95 @@
+Subject: airoha: take over the NCT7802Y fan in manual mode first
+
+FANCTL1 (sysfs pwm1) is read-only while Smart Fan IV runs (pwm1_enable=2),
+see NCT7802Y datasheet 7.2.91 and drivers/hwmon/nct7802.c. Writing pwm1=255
+before leaving Smart Fan IV can never be verified on real hardware. Switch to
+manual mode first, request full duty immediately, verify both independently,
+then program the curve. On a failed takeover return to Smart Fan IV. Publish
+/var/run/xr1710g-fan-curve (ok|failed) so xr1710g-fan-control never races
+this script for the PWM.
+
+---
+--- a/target/linux/airoha/an7581/base-files/etc/init.d/airoha_fan
++++ b/target/linux/airoha/an7581/base-files/etc/init.d/airoha_fan
+@@ -36,34 +36,65 @@
+ 	fi
+ }
+ 
++# Hand-off marker for xr1710g-fan-control (one PWM owner at a time).
++fan_curve_marker()
++{
++	printf '%s\n' "$1" > /var/run/xr1710g-fan-curve.new &&
++		mv -f /var/run/xr1710g-fan-curve.new /var/run/xr1710g-fan-curve
++}
++
++program_curve()
++{
++	local hwmon="$1"
++
++	write_fan_setting "$hwmon/pwm1_auto_point1_temp" 40000 || return 1
++	write_fan_setting "$hwmon/pwm1_auto_point2_temp" 50000 || return 1
++	write_fan_setting "$hwmon/pwm1_auto_point3_temp" 60000 || return 1
++	write_fan_setting "$hwmon/pwm1_auto_point4_temp" 70000 || return 1
++	write_fan_setting "$hwmon/pwm1_auto_point5_temp" 80000 || return 1
++
++	# The fifth PWM point is read-only.
++	write_fan_setting "$hwmon/pwm1_auto_point1_pwm" 54 || return 1
++	write_fan_setting "$hwmon/pwm1_auto_point2_pwm" 69 || return 1
++	write_fan_setting "$hwmon/pwm1_auto_point3_pwm" 95 || return 1
++	write_fan_setting "$hwmon/pwm1_auto_point4_pwm" 199 || return 1
++
++	write_fan_setting "$hwmon/pwm1_enable" 2
++}
++
+ boot()
+ {
+-	local hwmon
++	local hwmon mode duty
+ 
+ 	case $(board_name) in
+ 	gemtek,w1700k-ubi|\
+ 	gemtek,xr1710g-ubi)
++		rm -f /var/run/xr1710g-fan-curve
+ 		if ! hwmon="$(find_nct7802)"; then
+ 			logger -t airoha_fan "NCT7802 at 1fbf8000.i2c0/0-002e not found. Fan configuration skipped."
++			fan_curve_marker failed
+ 			return 1
+ 		fi
+ 
+-		# Switch to manual mode while programming the curve.
+-		write_fan_setting "$hwmon/pwm1_enable" 1 || return 1
+-
+-		write_fan_setting "$hwmon/pwm1_auto_point1_temp" 40000 || return 1
+-		write_fan_setting "$hwmon/pwm1_auto_point2_temp" 50000 || return 1
+-		write_fan_setting "$hwmon/pwm1_auto_point3_temp" 60000 || return 1
+-		write_fan_setting "$hwmon/pwm1_auto_point4_temp" 70000 || return 1
+-		write_fan_setting "$hwmon/pwm1_auto_point5_temp" 80000 || return 1
+-
+-		# The fifth PWM point is read-only.
+-		write_fan_setting "$hwmon/pwm1_auto_point1_pwm" 54 || return 1
+-		write_fan_setting "$hwmon/pwm1_auto_point2_pwm" 69 || return 1
+-		write_fan_setting "$hwmon/pwm1_auto_point3_pwm" 95 || return 1
+-		write_fan_setting "$hwmon/pwm1_auto_point4_pwm" 199 || return 1
++		# NCT7802Y FANCTL1 (pwm1) is read-only while Smart Fan IV runs
++		# (pwm1_enable=2). Enter manual mode first, request full duty right
++		# away, and verify both independently before touching the curve.
++		if ! write_fan_setting "$hwmon/pwm1_enable" 1 ||
++		   ! write_fan_setting "$hwmon/pwm1" 255 ||
++		   ! mode="$(cat "$hwmon/pwm1_enable")" || [ "$mode" != 1 ] ||
++		   ! duty="$(cat "$hwmon/pwm1")" || [ "$duty" != 255 ]; then
++			logger -t airoha_fan "Full-duty manual mode not confirmed; keeping Smart Fan IV."
++			write_fan_setting "$hwmon/pwm1_enable" 2
++			fan_curve_marker failed
++			return 1
++		fi
+ 
+-		write_fan_setting "$hwmon/pwm1_enable" 2 || return 1
++		# On a curve write error the fan stays in verified manual full duty.
++		if ! program_curve "$hwmon"; then
++			fan_curve_marker failed
++			return 1
++		fi
++		fan_curve_marker ok
+ 		;;
+ 	esac
+ }

@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+ns=xrmesh-control
+/usr/bin/ucode /usr/share/xrmesh/fabric.uc configured
+for br in br-lan br-xr br-xrw br-xrr; do [ -d "/sys/class/net/$br/bridge" ]; done
+[ "$(basename "$(readlink /sys/class/net/lan2/master)")" = br-lan ]
+[ "$(basename "$(readlink /sys/class/net/lan3/master)")" = br-xrw ]
+# A leaf only switches Ethernet frames. No WAN routing or source NAT runs here.
+sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0
+# Each end must be the kernel peer of the dedicated interface we created.
+if [ ! -e /sys/class/net/xr-data ]; then ip link add xr-data type veth peer name xr-up; fi
+[ "$(cat /sys/class/net/xr-data/iflink)" = "$(cat /sys/class/net/xr-up/ifindex)" ]
+ip link set xr-data master br-xr
+ip link set xr-data up
+ip link set xr-up up
+
+if [ ! -e "/var/run/netns/$ns" ]; then ip netns add "$ns"; fi
+ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.accept_ra=0 net.ipv6.conf.all.accept_ra=0 net.ipv6.conf.default.autoconf=0 net.ipv4.ip_forward=0
+ip netns exec "$ns" nft -f /etc/xr1710g/mesh-control.nft
+probe() {
+ local outside="$1" inside="$2" br="$3"
+ if [ ! -e "/sys/class/net/$outside" ]; then ip link add "$outside" type veth peer name "$inside"; fi
+ if [ -e "/sys/class/net/$inside" ]; then ip link set "$inside" netns "$ns"; fi
+ [ "$(cat /sys/class/net/$outside/iflink)" = "$(ip netns exec "$ns" cat "/sys/class/net/$inside/ifindex")" ]
+ ip link set "$outside" master "$br"
+ ip link set "$outside" up
+ ip -n "$ns" link set "$inside" addrgenmode eui64
+ ip -n "$ns" link set "$inside" up
+}
+probe xr-probe-w wire br-xrw
+probe xr-probe-r radio br-xrr
+exec /usr/sbin/xrmesh node

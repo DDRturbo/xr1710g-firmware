@@ -1,0 +1,217 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import * as uci from 'uci';
+import * as ubus from 'ubus';
+import {sha256,sha256_file} from 'digest';
+import {role} from 'xr1710g.network-observe';
+import {collect,validate,summary,apply,BOARD,hmacSha256,sameText,sealPlain,openPlain,isPlain,backupLines} from 'xr1710g.recovery-config';
+import {files} from 'xr1710g.network-layout';
+import {policyfile} from 'xr1710g.network-config';
+const methods={status:{},reset_check:{},factory_reset:{confirmed:true},export:{password:''},stage_config:{},
+ import_check:{password:''},import_apply:{password:'',confirmed:true,sha256:''}};
+// Format 2: header, base64 AES-256-CBC ciphertext, then "MAC <salt> <HMAC-SHA256>" over
+// the first two lines (encrypt-then-MAC; the MAC key is PBKDF2 from the password with
+// its own salt). Format 1 had no MAC and is refused: it could be altered unnoticed.
+// An empty backup password exports the unencrypted format 2 instead (PLAIN_HEADER,
+// one-line JSON, "SHA256 <hex>"); restore detects which of the two it was given.
+const base='/tmp/xr1710g-recovery', staged=base+'/import.xrbak', HEADER='XR1710G-CONFIG-BACKUP 2';
+const incoming='/tmp/xr1710g-import/config.xrbak';
+function check(b,s){if(!b) die(s);}
+function board(){return trim(fs.readfile('/tmp/sysinfo/board_name') ?? '')=='gemtek,xr1710g-ubi';}
+// Exactly the UBI layout patch 009 (xr_layout) accepts: volume number, name and type.
+const UBI_LAYOUT=[['fit','static'],['ubootenv','dynamic'],['ubootenv2','dynamic'],['factory','static'],['rootfs_data','dynamic']];
+function layout(){
+ let mtd=fs.readfile('/proc/mtd',4096) ?? '';
+ let parts=[['vendor','00600000'],['chainloader','00100000'],['ubi','1b700000'],['reserved_bmt','04200000']];
+ let rows=split(trim(mtd),'\n'), valid=length(rows)==5;
+ for(let i,v in parts){
+  let a=match(rows[+i+1] ?? '',/^mtd([0-9]+): ([0-9a-f]+) [0-9a-f]+ "([^"]+)"$/);
+  if(!a || +a[1]!=+i || a[2]!=v[1] || a[3]!=v[0]) valid=false;
+ }
+ let attached=filter(fs.glob('/sys/class/ubi/ubi[0-9]*'),p=>match(p,/\/ubi[0-9]+$/) && trim(fs.readfile(p+'/mtd_num') ?? '')=='2');
+ let ubi=length(attached)==1 ? attached[0] : null;
+ let at=(i,v)=>ubi!=null && trim(fs.readfile(ubi+'_'+i+'/name') ?? '')==v[0] && trim(fs.readfile(ubi+'_'+i+'/type') ?? '')==v[1];
+ let ok=map(UBI_LAYOUT,(v,i)=>at(i,v));
+ let count=ubi ? length(filter(fs.glob(ubi+'_*') ?? [],p=>match(p,/_[0-9]+$/))) : 0;
+ let volumes=map([1,2,3],i=>({name:UBI_LAYOUT[i][0],present:ok[i]}));
+ return {volumes,mtd_match:valid,attached:ubi!=null,
+   ubi_layout:ubi=='/sys/class/ubi/ubi0' && count==length(UBI_LAYOUT) && !length(filter(ok,x=>!x))};
+}
+// firstboot -y only when ubi0_0..4 are exactly fit/ubootenv/ubootenv2/factory/rootfs_data.
+function resetReady(l){return board() && l.mtd_match && l.ubi_layout===true;}
+function extensionInstalled(){return !!fs.lstat('/usr/libexec/xr1710g-modules/extension-installed') || !!fs.lstat('/etc/xr1710g/extension-active') || length(fs.glob('/etc/xr1710g/extension.d/*.json') ?? [])>0;}
+function firmwareVersion(){
+ try{let v=json(fs.readfile('/etc/xr1710g/ota-release.json',2048) ?? '{}').version;return type(v)=='string' && length(v)<=64?v:'';}catch(e){return '';}
+}
+// Backup password: same policy as the admin password (printable ASCII, 8-128).
+function passwordOK(p){return type(p)=='string' && length(p)>=8 && length(p)<=128 && !match(p,/[^ -~]/) && trim(p)==p;}
+function privateDir(){
+ fs.mkdir(base,0700);let d=fs.lstat(base);
+ check(d?.type=='directory' && d.mode==0700 && d.uid==0,'unsafe_directory');
+ let gate=fs.open(base,'r');check(gate && gate.lock('xn'),'busy');
+ return gate;
+}
+function put(path,raw){let f=fs.open(path,'w',0600);check(f && f.write(raw)==length(raw) && f.close() && fs.chmod(path,0600),'write_failed');}
+// AES-256-CBC with a PBKDF2 key from the backup password. The password reaches
+// openssl through a private file, never argv or the environment.
+function crypt(decrypt,input,output,password){
+ let pass=base+'/.pass';
+ put(pass,password);
+ let rc=system(['/usr/bin/openssl','enc',decrypt?'-d':'-e','-aes-256-cbc','-pbkdf2','-iter','200000','-md','sha256',
+  '-salt','-a','-A','-in',input,'-out',output,'-pass','file:'+pass]);
+ fs.unlink(pass);
+ return rc==0;
+}
+// PBKDF2-SHA256 (200000 rounds) MAC key; the password stays in a private file.
+function macKey(password,salt){
+ check(match(salt,/^[0-9a-f]{16}$/),'unsupported_backup');
+ let pass=base+'/.pass';
+ put(pass,password);
+ let p=fs.popen('/usr/bin/openssl enc -e -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -S '+salt+' -pass file:'+pass+' -P 2>/dev/null','r');
+ let out=p?.read(1024), rc=p ? p.close() : -1;
+ fs.unlink(pass);
+ let m=match(out ?? '',/(^|\n)key=([0-9A-F]{64})\n/);
+ check(rc==0 && m,'encryption_failed');
+ return hexdec(m[2]);
+}
+function sealMAC(password,body){
+ let r=fs.open('/dev/urandom','r'), salt=r ? hexenc(r.read(8)) : '';
+ if(r)r.close();
+ check(length(salt)==16,'encryption_failed');
+ return 'MAC '+salt+' '+hmacSha256(sha256,macKey(password,salt),HEADER+'\n'+body);
+}
+function exportConfig(password){
+ check(type(password)=='string','invalid_argument');
+ let encrypted=password!=='';
+ if(encrypted)check(passwordOK(password),'invalid_backup_password');
+ let doc=collect(uci.cursor('/etc/config','/dev/null'),firmwareVersion());
+ let checked=validate(doc,{board:BOARD});   // never hand out a backup this router would refuse
+ let host=replace(doc.system.hostname,/[^A-Za-z0-9-]/g,''), day=localtime();
+ let filename=sprintf('%s-config-%04d%02d%02d.xrbak',host,day.year,day.mon,day.mday);
+ if(!encrypted){
+  let content=sealPlain(sha256,doc);
+  check(length(content)<=131072,'backup_too_large');   // the upload limit of a restore
+  return {ok:true,filename,content,encrypted:false,summary:summary(checked)};
+ }
+ let plain=base+'/export.json', sealed=base+'/export.enc';
+ put(plain,sprintf('%J',doc));
+ let ok=crypt(false,plain,sealed,password);
+ fs.unlink(plain);
+ let body=ok?fs.readfile(sealed,262144):null; fs.unlink(sealed);
+ check(body && length(body)<=262144,'encryption_failed');
+ body=trim(body);
+ return {ok:true,filename,content:HEADER+'\n'+body+'\n'+sealMAC(password,body)+'\n',encrypted:true,summary:summary(checked)};
+}
+// Returns {encrypted, v}: the validated document and the format it came in.
+function readBackup(password){
+ check(type(password)=='string','invalid_argument');
+ check(fs.lstat(staged)?.type=='file','no_backup_uploaded');
+ let lines=backupLines(fs.readfile(staged,131073));
+ let target={board:trim(fs.readfile('/tmp/sysinfo/board_name') ?? '')};
+ // Unencrypted backup: no password needed, the integrity line must match.
+ if(isPlain(lines))return {encrypted:false,v:validate(openPlain(sha256,lines),target)};
+ check(length(lines)==3 && trim(lines[0])==HEADER && match(lines[1],/^[A-Za-z0-9+\/=]{24,}$/),'unsupported_backup');
+ let tag=match(lines[2],/^MAC ([0-9a-f]{16}) ([0-9a-f]{64})$/);
+ check(tag,'unsupported_backup');
+ check(password!=='','backup_password_required');
+ check(passwordOK(password),'invalid_backup_password');
+ // Authenticate before decrypting: a changed byte (or another password) never reaches openssl.
+ check(sameText(hmacSha256(sha256,macKey(password,tag[1]),HEADER+'\n'+lines[1]),tag[2]),'wrong_backup_password');
+ let sealed=base+'/import.enc', plain=base+'/import.json';
+ put(sealed,lines[1]+'\n');
+ let ok=crypt(true,sealed,plain,password), raw=ok?fs.readfile(plain,262145):null;
+ fs.unlink(sealed);fs.unlink(plain);
+ check(raw,'wrong_backup_password');
+ let doc=null;try{doc=json(raw);}catch(e){}
+ check(type(doc)=='object','wrong_backup_password');
+ return {encrypted:true,v:validate(doc,target)};
+}
+// Everything a restore writes, so a failure puts the exact previous bytes back.
+const restored=['/etc/config/system','/etc/config/network','/etc/config/dhcp','/etc/config/firewall','/etc/config/wireless',policyfile,files.ppp];
+function importApply(v,b){
+ let c0=uci.cursor('/etc/config','/dev/null');
+ check(index(['gateway','standalone'],role(c0))>=0,'gateway_only');
+ // Do not race a network transaction, an XRMesh switch or a local extension change.
+ let lifecycle=fs.open('/etc/xrmesh-switch','r');check(lifecycle && lifecycle.lock('xn'),'busy');
+ fs.mkdir('/var/run/xr1710g-network',0700);
+ let net=fs.open('/var/run/xr1710g-network/lock','ae',0600);check(net && net.lock('xn'),'busy');
+ for(let p in ['/etc/xr1710g/network-rollback/trial','/etc/xr1710g/network-rollback/meta','/etc/xr1710g/mesh-pending.wireless'])
+  check(!fs.lstat(p),'change_pending');
+ for(let pkg in ['system','network','dhcp','firewall','wireless'])check(!fs.stat('/tmp/.uci/'+pkg)?.size,'settings_busy');
+ let before={};
+ for(let p in restored){let st=fs.lstat(p);check(st?.type=='file' && st.uid==0 && st.nlink==1,'unsafe_config');before[p]={raw:fs.readfile(p,262145),mode:st.mode};check(length(before[p].raw)<=262144,'unsafe_config');}
+ let savedir=base+'/uci';fs.mkdir(savedir,0700);
+ for(let pkg in ['system','network','dhcp','firewall','wireless'])fs.unlink(savedir+'/'+pkg);
+ try{
+  let extra=apply(uci.cursor('/etc/config',savedir),v);
+  let write=(path,raw,mode)=>{let f=fs.open(path+'.xr-new','w',mode);check(f && f.write(raw)==length(raw) && f.close() && fs.chmod(path+'.xr-new',mode) && fs.rename(path+'.xr-new',path),'restore_failed');};
+  write(files.ppp,extra.ppp,0600);
+  write(policyfile,extra.policy,before[policyfile].mode);
+  system('/bin/sync');
+ }catch(e){
+  // Put the exact previous bytes back and prove it; otherwise say so plainly.
+  let undone=true;
+  for(let p,o in before){
+   let f=fs.open(p+'.xr-undo','w',o.mode);
+   let ok=f && f.write(o.raw)==length(o.raw) && f.close() && fs.chmod(p+'.xr-undo',o.mode) && fs.rename(p+'.xr-undo',p);
+   if(!ok || fs.readfile(p,262145)!==o.raw)undone=false;
+  }
+  system('/bin/sync');
+  if(!undone)die('restore_rollback_failed');
+  die(match(''+e,/^[a-z_]{1,40}$/)?''+e:'restore_failed');
+ }
+ let fanApplied=true;
+ if(v.fan_preset!=trim(fs.readfile('/etc/xr1710g/fan-preset') ?? 'auto')){
+  let therm=b?.call('xr1710g.thermal','status',{});
+  let set=therm?.ok ? b.call('xr1710g.thermal','preset',{profile:v.fan_preset,expected:therm.revision}) : null;
+  fanApplied=set?.ok===true;
+ }
+ fs.unlink(staged);
+ // A restart brings every service up from the restored files. Delayed so this reply arrives.
+ system('(sleep 3; /sbin/reboot) </dev/null >/dev/null 2>&1 &');
+ return {ok:true,applied:true,rebooting:true,management_address:v.lan.address,fan_preset_applied:fanApplied};
+}
+function handle(m,q){
+ check(type(q)=='object' && length(keys(q))==length(keys(methods[m])),'invalid_argument');
+ let l=layout();
+ if(m=='status' || m=='reset_check')
+  return {ok:true,board_match:board(),profile:'xr1710g-t4',
+   protected_volumes:l.volumes,mtd_match:l.mtd_match,reset_ready:resetReady(l),reset_executed:false,extension_installed:extensionInstalled()};
+ if(m=='factory_reset'){
+  // Factory reset from the web page. Preconditions are re-checked here, never taken
+  // from the browser: board, MTD layout, static fit volume and the three protected
+  // UBI volumes (ubootenv, ubootenv2, factory) must all be intact.
+  check(q.confirmed===true,'confirmation_required');
+  check(resetReady(l),'reset_not_ready');
+  // Do not race an XRMesh role switch or a local extension install/uninstall.
+  let lifecycle=fs.open('/etc/xrmesh-switch','r');check(lifecycle && lifecycle.lock('xn'),'busy');
+  // firstboot only resets the rootfs_data overlay (all settings and installed local
+  // extensions). fit, ubootenv, ubootenv2 and factory are separate UBI volumes that it
+  // never opens. The reboot is delayed so this reply reaches the browser first.
+  check(system(['/sbin/firstboot','-y'])==0,'reset_failed');
+  system('(sleep 3; /sbin/reboot) </dev/null >/dev/null 2>&1 &');
+  return {ok:true,reset:true,rebooting:true};
+ }
+ check(board(),'target_mismatch');
+ if(m=='import_apply')check(q.confirmed===true,'confirmation_required');
+ let gate=privateDir();
+ if(m=='export')return exportConfig(q.password);
+ if(m=='stage_config'){
+  // Called by http.uc right after the upload landed in the import directory.
+  let st=fs.lstat(incoming);
+  check(st?.type=='file' && st.uid==0 && st.nlink==1 && st.size>0 && st.size<=131072,'unsafe_file');
+  check(fs.rename(incoming,staged) && fs.chmod(staged,0600),'write_failed');
+  return {ok:true,sha256:sha256_file(staged)};
+ }
+ // The digest binds the confirmation to the exact backup that was checked: another
+ // tab may have uploaded a different file in between.
+ let digest=fs.lstat(staged)?.type=='file' ? sha256_file(staged) : null;
+ if(m=='import_apply')check(type(q.sha256)=='string' && match(q.sha256,/^[0-9a-f]{64}$/) && digest===q.sha256,'backup_changed');
+ let r=readBackup(q.password);
+ if(m=='import_check')return {ok:true,compatible:true,encrypted:r.encrypted,current_firmware:firmwareVersion(),summary:summary(r.v),sha256:digest};
+ return importApply(r.v,ubus.connect());
+}
+if(ARGV[0]=='list'){printf('%J\n',methods);exit(0);}
+if(length(ARGV)!=2 || ARGV[0]!='call' || !exists(methods,ARGV[1])) exit(1);
+try{printf('%J\n',handle(ARGV[1],json(fs.stdin.read(1024))));}catch(e){printf('%J\n',{ok:false,error:''+e});}

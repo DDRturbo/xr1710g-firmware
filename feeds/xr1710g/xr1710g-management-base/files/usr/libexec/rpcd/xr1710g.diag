@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+ list) printf '%s\n' '{"ping":{"target":"","count":0},"traceroute":{"target":"","max_hops":0},"iperf_status":{"binding":""},"iperf_start":{"mode":"","port":0,"target":"","duration":0,"binding":""},"iperf_stop":{"binding":""},"speedtest_status":{"binding":""},"speedtest_start":{"server_id":"","binding":""},"speedtest_cancel":{"id":"","binding":""}}' ;;
+ call) exec /usr/sbin/xr1710g-webctl api diag "$2" ;;
+ *) exit 1 ;;
+esac

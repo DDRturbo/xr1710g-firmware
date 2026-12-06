@@ -1,0 +1,48 @@
+#!/usr/bin/ucode
+'use strict';
+// Configured rules must also admit the rescue path after the next fw4 reload.
+import * as fs from 'fs';
+import * as uci from 'uci';
+import {sha256_file} from 'digest';
+const c=uci.cursor('/etc/config','/dev/null'), sections=c.get_all('firewall');
+function list(v){return type(v)=='array'?v:v==null?[]:split(v,/[ \t]+/);}
+function affected(v,port){
+ if(!v)return true;
+ for(let p in list(v)){
+  let range=match(p,/^([0-9]{1,5})([-:]([0-9]{1,5}))?$/);
+  if(!range || (+range[1]<=port && +(range[3] ?? range[1])>=port))return true;
+ }
+ return false;
+}
+function tcp(v){let p=list(v);return !length(p) || index(p,'tcp')>=0 || index(p,'all')>=0 || index(p,'6')>=0 || length(filter(p,t=>t!='udp' && t!='icmp' && t!='icmpv6'))>0;}
+function pristine(path){let h=sha256_file('/rom'+path);return h && sha256_file(path)===h;}
+function rootFile(p){let st=fs.lstat(p);return st?.type=='file' && st.uid==0 && st.gid==0 && !(st.mode&0022) && st.nlink==1;}
+// EXTENSION-CONTRACT §5.1: an installed extension may add its own independent table
+// as /etc/xr1710g/extension.d/<id>.nft next to its root-owned <id>.json descriptor.
+function extensionInclude(s){
+ let m=match(s.path ?? '',/^\/etc\/xr1710g\/extension\.d\/([a-z][a-z0-9_-]{0,31})\.nft$/);
+ return !!m && index(['ruleset-prepend','ruleset-append'],s.position)>=0 &&
+  rootFile(s.path) && rootFile('/etc/xr1710g/extension.d/'+m[1]+'.json');
+}
+let sshPort=int(c.get('dropbear','main','Port'));
+let zones=0;
+for(let name,s in sections ?? {}){
+ if(s.enabled=='0')continue;
+ let kind=s['.type'];
+ if(kind=='include'){
+  if(s.type=='nftables' && extensionInclude(s))continue;
+  if(s.type!='nftables' || s.position!='ruleset-append' || index(['/etc/xr1710g/management.nft','/etc/xr1710g/mesh-lan3.nft'],s.path)<0 || !(s.path=='/etc/xr1710g/management.nft'?system(['/usr/sbin/xr1710g-webctl','management-rules'])==0:pristine(s.path)))exit(1);
+ }
+ if(kind=='zone' && index(list(s.network),'lan')>=0){
+  if(s.name!='lan')exit(1);
+  zones++;
+ }
+ if(s.family=='ipv6')continue;
+ if(kind=='redirect' && index(['lan','*'],s.src)>=0 && tcp(s.proto) && affected(s.src_dport,sshPort))exit(1);
+ if(kind!='rule' || s.target=='ACCEPT')continue;
+ if(index(['lan','*'],s.src)>=0 && !s.dest && tcp(s.proto) && affected(s.dest_port,sshPort))exit(1);
+ if(!s.src && index(['lan','*'],s.dest)>=0 && tcp(s.proto) && affected(s.src_port,sshPort))exit(1);
+}
+if(zones!=1 || c.get('firewall','xr1710g_management','enabled')!='1')exit(1);
+for(let p in fs.glob('/etc/nftables.d/*.nft'))if(!pristine(p))exit(1);
+exit(0);

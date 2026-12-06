@@ -1,0 +1,517 @@
+diff --git a/package/base-files/files/lib/upgrade/do_stage2 b/package/base-files/files/lib/upgrade/do_stage2
+index 0e32445..d08f298 100755
+--- a/package/base-files/files/lib/upgrade/do_stage2
++++ b/package/base-files/files/lib/upgrade/do_stage2
+@@ -6,7 +6,7 @@ include /lib/upgrade
+ 
+ v "Performing system upgrade..."
+ if type 'platform_do_upgrade' >/dev/null 2>/dev/null; then
+-	platform_do_upgrade "$IMAGE"
++	platform_do_upgrade "$IMAGE" || exit $?
+ else
+ 	default_do_upgrade "$IMAGE"
+ fi
+diff --git a/package/base-files/files/lib/upgrade/nand.sh b/package/base-files/files/lib/upgrade/nand.sh
+index e190944..79f22e5 100644
+--- a/package/base-files/files/lib/upgrade/nand.sh
++++ b/package/base-files/files/lib/upgrade/nand.sh
+@@ -499,6 +499,11 @@ nand_do_restore_config() {
+ # $(1): firmware file path
+ # $(2): (optional) pipe command to extract firmware
+ nand_do_upgrade() {
++	if [ -n "${CI_XR1710G_PRESERVE_UBI:-}" ]; then
++		xr_install_fit "$1"
++		return $?
++	fi
++
+ 	local file="$1"
+ 	local cmd="$2"
+ 
+diff --git a/package/base-files/files/sbin/sysupgrade b/package/base-files/files/sbin/sysupgrade
+index 8d75152..b70fc3c 100755
+--- a/package/base-files/files/sbin/sysupgrade
++++ b/package/base-files/files/sbin/sysupgrade
+@@ -398,15 +398,25 @@ case "$IMAGE" in
+ 	/tmp/*)	;;
+ 	*)
+ 		v "Image not in /tmp, copying..."
+-		cp -f "$IMAGE" /tmp/sysupgrade.img
++		cp -f "$IMAGE" /tmp/sysupgrade.img || exit 1
+ 		IMAGE=/tmp/sysupgrade.img
+ 		;;
+ esac
+ 
+-json_load "$(/usr/libexec/validate_firmware_image "$IMAGE")" || {
++prepare=
++if [ "$TEST" -eq 0 ]; then
++	prepare=prepare
++	[ "$FORCE" -eq 0 ] || prepare=prepare-force
++fi
++json_load "$(/usr/libexec/validate_firmware_image "$IMAGE" "$prepare")" || {
+ 	echo "Failed to check image"
+ 	exit 1
+ }
++json_get_var staged "upgrade_image"
++if [ -n "$staged" ]; then
++	IMAGE="$staged"
++	trap 'platform_discard_image "$staged"' EXIT
++fi
+ json_get_var valid "valid"
+ json_get_var forceable "forceable"
+ [ "$valid" -eq 0 ] && {
+@@ -443,6 +453,7 @@ fi
+ 
+ install_bin /sbin/upgraded
+ v "Commencing upgrade. Closing all shell sessions."
++[ -z "$staged" ] || trap - EXIT
+ 
+ if [ -n "$FAILSAFE" ]; then
+ 	printf '%s\x00%s\x00%s' "$RAM_ROOT" "$IMAGE" "$COMMAND" >/tmp/sysupgrade
+diff --git a/package/base-files/files/usr/libexec/validate_firmware_image b/package/base-files/files/usr/libexec/validate_firmware_image
+index 870d9be..7e2d4e2 100755
+--- a/package/base-files/files/usr/libexec/validate_firmware_image
++++ b/package/base-files/files/usr/libexec/validate_firmware_image
+@@ -39,6 +39,17 @@ err_to_bool() {
+ 	[ "$1" -ne 0 ] && echo 0 || echo 1
+ }
+ 
++original="$1"
++prepared=
++mode="${2:-}"
++if { [ "$mode" = prepare ] || [ "$mode" = prepare-force ]; } && type platform_prepare_image >/dev/null 2>&1; then
++	if prepared="$(platform_prepare_image "$original")" && [ -n "$prepared" ]; then
++		set -- "$prepared"
++	else
++		notify_firmware_broken
++	fi
++fi
++
+ fwtool_check_signature "$1" >&2
+ FWTOOL_SIGNATURE=$?
+ [ "$FWTOOL_SIGNATURE" -ne 0 ] && notify_firmware_invalid
+@@ -69,7 +80,14 @@ json_init
+ 		esac
+ 		json_set_namespace validate_firmware_image old_ns
+ 	json_close_object
+-	json_add_boolean valid "$VALID"
++	if [ -n "$prepared" ] && [ "$prepared" != "$original" ]; then
++	if [ "$FORCEABLE" = 0 ] || { [ "$VALID" = 0 ] && [ "$mode" != prepare-force ]; }; then
++		platform_discard_image "$prepared"
++	else
++		json_add_string upgrade_image "$prepared"
++	fi
++fi
++json_add_boolean valid "$VALID"
+ 	json_add_boolean forceable "$FORCEABLE"
+ 	json_add_boolean allow_backup "$ALLOW_BACKUP"
+ json_dump -i
+diff --git a/package/system/procd/patches/990-preserve-validated-upgrade-image.patch b/package/system/procd/patches/990-preserve-validated-upgrade-image.patch
+new file mode 100644
+index 0000000..5ecb740
+--- /dev/null
++++ b/package/system/procd/patches/990-preserve-validated-upgrade-image.patch
+@@ -0,0 +1,68 @@
++--- a/system.c
+++++ b/system.c
++@@ -682 +682 @@
++-static enum vjson_state validate_firmware_image_call(const char *file, char **err)
+++static enum vjson_state validate_firmware_image_call(const char *file, const char *prepare, char **err)
++@@ -722 +722 @@
++-		execl(path, path, file, NULL);
+++		execl(path, path, file, prepare, NULL);
++@@ -760 +760 @@
++-	ret = validate_firmware_image_call(blobmsg_get_string(tb[VALIDATE_FIRMWARE_IMAGE_PATH]), &err);
+++	ret = validate_firmware_image_call(blobmsg_get_string(tb[VALIDATE_FIRMWARE_IMAGE_PATH]), NULL, &err);
++@@ -810,0 +811 @@
+++		VALIDATION_IMAGE,
++@@ -813,0 +815 @@
+++		[VALIDATION_IMAGE] = { .name = "upgrade_image", .type = BLOBMSG_TYPE_STRING },
++@@ -831 +833,3 @@
++-	ret = validate_firmware_image_call(blobmsg_get_string(tb[SYSUPGRADE_PATH]), &err);
+++	ret = validate_firmware_image_call(blobmsg_get_string(tb[SYSUPGRADE_PATH]),
+++					   tb[SYSUPGRADE_FORCE] && blobmsg_get_bool(tb[SYSUPGRADE_FORCE]) ?
+++					   "prepare-force" : "prepare", &err);
++@@ -864,0 +869 @@
+++				 validation[VALIDATION_IMAGE] ? blobmsg_get_string(validation[VALIDATION_IMAGE]) :
++--- a/upgraded/upgraded.c
+++++ b/upgraded/upgraded.c
++@@ -17,0 +18 @@
+++#include <sys/stat.h>
++@@ -65,0 +67,26 @@
+++/* The stage directory is root-owned, private to this validated request.
+++ * Pin it before pivot_root so an abnormal writer exit can never erase
+++ * evidence of a possibly incomplete update by losing the pathname.
+++ */
+++static int staged_image_directory(const char *image)
+++{
+++	static const char prefix[] = "/tmp/xr1710g-upgrade.";
+++	char dir[sizeof(prefix) + 6];
+++	struct stat st;
+++	int fd;
+++
+++	if (strncmp(image, prefix, sizeof(prefix) - 1) ||
+++	    strlen(image) != sizeof(dir) - 1 + strlen("/image") ||
+++	    strcmp(image + sizeof(dir) - 1, "/image") ||
+++	    memchr(image + sizeof(prefix) - 1, '/', 6))
+++		return -2;
+++	memcpy(dir, image, sizeof(dir) - 1);
+++	dir[sizeof(dir) - 1] = 0;
+++	fd = open(dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+++	if (fd >= 0 && (fstat(fd, &st) || st.st_uid || (st.st_mode & 0777) != 0700)) {
+++		close(fd);
+++		return -1;
+++	}
+++	return fd;
+++}
+++
++@@ -96,0 +124,2 @@
+++	int stage_fd = staged_image_directory(argv[1]);
+++
++@@ -99 +128,4 @@
++-	sysupgrade(argv[1], argv[2]);
+++	if (stage_fd == -1)
+++		fprintf(stderr, "XR1710G: cannot pin upgrade directory; refusing before writes\n");
+++	else
+++		sysupgrade(argv[1], argv[2]);
++@@ -100,0 +133,5 @@
+++	if (stage_fd >= 0 && (!faccessat(stage_fd, "writing", F_OK, 0) || errno != ENOENT)) {
+++		fprintf(stderr, "XR1710G STOP_PARTIAL: retaining ramfs and watchdog after stage2 exit\n");
+++		for (;;)
+++			uloop_run();
+++	}
+diff --git a/package/utils/fitblk/files/fit.sh b/package/utils/fitblk/files/fit.sh
+index 4e3e5fe..03614c6 100644
+--- a/package/utils/fitblk/files/fit.sh
++++ b/package/utils/fitblk/files/fit.sh
+@@ -52,6 +52,9 @@ fit_do_upgrade() {
+ 	if [ -n "${CI_XR1710G_PRESERVE_UBI:-}" ]; then
+ 		[ "$CI_METHOD:${CI_UBIPART:-}:${CI_KERNPART:-}:${CI_KERNVOLID:-}" = "ubi:ubi:fit:" ] &&
+ 			[ "$(xr1710g_ubi_snapshot)" = "$CI_XR1710G_PRESERVE_UBI" ] || return 1
++		# The XR writer verifies the backing device before releasing it.
++		nand_do_upgrade "$1"
++		return $?
+ 	fi
+ 	[ -e /dev/fit0 ] && fitblk /dev/fit0
+ 	[ -e /dev/fitrw ] && fitblk /dev/fitrw
+diff --git a/target/linux/airoha/an7581/base-files/lib/upgrade/platform.sh b/target/linux/airoha/an7581/base-files/lib/upgrade/platform.sh
+index 1ccc5ad..94feedf 100644
+--- a/target/linux/airoha/an7581/base-files/lib/upgrade/platform.sh
++++ b/target/linux/airoha/an7581/base-files/lib/upgrade/platform.sh
+@@ -1,4 +1,4 @@
+-RAMFS_COPY_BIN='fitblk fit_check_sign stat'
++RAMFS_COPY_BIN='fitblk fit_check_sign stat tr head sha256sum mktemp readlink'
+ 
+ REQUIRE_IMAGE_METADATA=1
+ 
+@@ -19,17 +19,14 @@ nokia_initial_setup()
+ }
+ 
+ platform_check_image() {
+-	local board=$(board_name)
++	local board
++	board="$(xr_board)" || return 74
+ 
+ 	[ "$#" -gt 1 ] && return 1
+ 
+ 	case "$board" in
+ 	gemtek,xr1710g-ubi)
+-		xr1710g_upgrade_ubi >/dev/null || {
+-			echo "XR1710G requires the active FIT, factory and both environment volumes." >&2
+-			return 1
+-		}
+-		fit_check_image "$1"
++		xr_check_image "$1"
+ 		return $?
+ 		;;
+ 	nokia,xg-040g-md-ubi|\
+@@ -47,7 +44,8 @@ platform_check_image() {
+ }
+ 
+ platform_do_upgrade() {
+-	local board=$(board_name)
++	local board
++	board="$(xr_board)" || return 74
+ 
+ 	case "$board" in
+ 		gemtek,w1700k-ubi|\
+@@ -57,7 +55,7 @@ platform_do_upgrade() {
+ 			;;
+ 		gemtek,xr1710g-ubi)
+ 			local attached
+-			attached="$(xr1710g_upgrade_ubi)" || return 1
++			attached="$(xr1710g_upgrade_ubi)" || return 74
+ 			CI_XR1710G_PRESERVE_UBI="$attached" CI_KERN_UBIPART=ubi CI_ROOT_UBIPART=ubi \
+ 				CI_DATA_UBIPART=ubi CI_ROOTPART=rootfs UPGRADE_OPT_ADD_PROVISIONING=0 fit_do_upgrade "$1"
+ 			;;
+@@ -68,7 +66,8 @@ platform_do_upgrade() {
+ }
+ 
+ platform_pre_upgrade() {
+-	local board=$(board_name)
++	local board
++	board="$(xr_board)" || return 74
+ 
+ 	case "$board" in
+ 	nokia,xg-040g-md)
+diff --git a/target/linux/airoha/an7581/base-files/lib/upgrade/xr1710g.sh b/target/linux/airoha/an7581/base-files/lib/upgrade/xr1710g.sh
+new file mode 100644
+index 0000000..da22c0a
+--- /dev/null
++++ b/target/linux/airoha/an7581/base-files/lib/upgrade/xr1710g.sh
+@@ -0,0 +1,256 @@
++# XR1710G ordinary FIT upgrades. Keep the single boot volume and its three
++# protected neighbours bound to the same request through the switch to ramfs.
++
++xr_board() {
++	local dt board
++	dt="$(tr '\000' '\n' </proc/device-tree/compatible | head -n 1)" || return 1
++	board="$(board_name)" || return 1
++	[ -n "$dt" ] && [ "$dt" = "$board" ] || return 1
++	case "$dt" in
++		gemtek,xr1710g-ubi|gemtek,w1700k-ubi|nokia,xg-040g-md|nokia,xg-040g-md-ubi|\
++		quantum,q1000k-ubi|nokia,valyrian|airoha,an7581-evb|airoha,an7581-multievb)
++			printf '%s\n' "$dt";;
++		*) return 1;;
++	esac
++}
++
++# Verify the actual character device too. A pre-existing /dev name alone is
++# insufficient after detach/reattach. Sysfs reports decimal, stat hexadecimal.
++xr_devno() {
++	local node="$1" path="$2" numbers
++	numbers="$(cat "$node/dev")" || return 1
++	[ -c "$path" ] && [ "$node" -ef "/sys/dev/char/$numbers" ] &&
++		[ "$(stat -Lc '%t:%T' "$path")" = "$(printf '%x:%x' "${numbers%:*}" "${numbers#*:}")" ] || return 1
++	printf '%s\n' "$numbers"
++}
++
++xr_volume() {
++	local n="$1" name="$2" type="$3" node="/sys/class/ubi/$1" number ino
++	[ "$(cat "$node/name")" = "$name" ] && [ "$(cat "$node/type")" = "$type" ] || return 1
++	number="$(xr_devno "$node" "/dev/$n")" && ino="$(stat -Lc '%d:%i' "$node")" || return 1
++	printf '%s %s %s %s %s\n' "$n" "$name" "$type" "$number" "$ino"
++}
++
++xr_protected() {
++	local parent="/sys/class/ubi/$ubi" number ident
++	[ "$(nand_find_ubi ubi)" = "$ubi" ] && [ "$(cat "$parent/ro_mode")" = 0 ] || return 1
++	number="$(xr_devno "$parent" "/dev/$ubi")" && ident="$(xr1710g_ubi_identity "$ubi")" || return 1
++	printf '%s %s\n' "$ident" "$number"
++	xr_volume "${ubi}_1" ubootenv dynamic &&
++		xr_volume "${ubi}_2" ubootenv2 dynamic &&
++		xr_volume "${ubi}_3" factory static
++}
++
++xr_layout() {
++	local held
++	[ -z "$(nand_find_volume "$ubi" rootfs)" ] || return 1
++	held="$(xr_protected)" || return 1
++	printf '%s\n' "$held"
++	xr_volume "${ubi}_0" fit static || return 1
++	if [ -e "/sys/class/ubi/${ubi}_4" ]; then
++		xr_volume "${ubi}_4" rootfs_data dynamic || return 1
++	else
++		[ -z "$(nand_find_volume "$ubi" rootfs_data)" ] || return 1
++		echo no-data
++	fi
++	[ "$(xr_protected)" = "$held" ]
++}
++
++xr_backing() {
++	local block="ubiblock${ubi#ubi}_0" fit=/sys/class/block/fit0
++	[ -b /dev/fit0 ] && [ -e "$fit" ] &&
++		[ "$fit/device" -ef /sys/devices/platform/fitblk/fit0 ] &&
++		[ "/sys/class/block/$block" -ef "/sys/class/ubi/${ubi}_0/$block" ] &&
++		[ /sys/devices/platform/fitblk/lower_dev -ef "/sys/class/block/$block" ]
++}
++
++xr_image_id() {
++	local sum bytes
++	[ -f "$1" ] && bytes="$(stat -Lc %s "$1")" && [ "$bytes" -gt 0 ] || return 1
++	sum="$(sha256sum <"$1")" || return 1
++	printf '%s %s\n' "$bytes" "${sum%% *}"
++}
++
++xr_stage_dir() {
++	local dir="${1%/image}"
++	case "$1" in /tmp/xr1710g-upgrade.??????/image) ;; *) return 1;; esac
++	[ ! -L "$dir" ] && [ -d "$dir" ] && [ "$(stat -c '%u:%a' "$dir")" = 0:700 ] &&
++		[ ! -L "$1" ] && [ -f "$1" ] && [ -f "$dir/binding" ] && [ -L "$dir/source" ]
++}
++
++xr_receipt() {
++	local id layout
++	xr1710g_upgrade_ubi >/dev/null && xr_backing || return 1
++	layout="$(xr_layout)" && id="$(xr_image_id "$1")" || return 1
++	printf '%s\n%s\n' "$layout" "$id"
++}
++
++# Called only for a real dispatch, before the ordinary metadata and FIT checks.
++# procd passes this private path on to upgraded; validation-only calls stay pure.
++platform_prepare_image() (
++	local board src dir before after ubi=ubi0
++	board="$(xr_board)" || return 74
++	[ "$board" = gemtek,xr1710g-ubi ] || { printf '%s\n' "$1"; return 0; }
++	if xr_stage_dir "$1"; then
++		printf '%s\n' "$1"
++		return 0
++	fi
++	src="$(readlink -f "$1")" && [ -f "$src" ] || return 74
++	before="$(xr_receipt "$src")" || return 74
++	umask 077
++	dir="$(mktemp -d /tmp/xr1710g-upgrade.XXXXXX)" || return 74
++	trap 'rm -f "$dir/image" "$dir/source" "$dir/binding"; rmdir "$dir"' EXIT
++	cp "$src" "$dir/image" && chmod 400 "$dir/image" && ln -s "$src" "$dir/source" || return 74
++	after="$(xr_receipt "$dir/image")" && [ "$before" = "$after" ] &&
++		printf '%s\n' "$after" >"$dir/binding" || return 74
++	trap - EXIT
++	printf '%s\n' "$dir/image"
++)
++
++platform_discard_image() {
++	xr_stage_dir "$1" || return 0
++	local dir="${1%/image}"
++	rm -f "$dir/source" "$dir/image" "$dir/binding"
++	rmdir "$dir"
++}
++
++xr_check_image() {
++	local image="$1" ubi=ubi0 current
++	current="$(xr_receipt "$image")" || return 74
++	if xr_stage_dir "$image"; then
++		[ "$current" = "$(cat "${image%/*}/binding")" ] &&
++			[ "$(xr_image_id "${image%/*}/source")" = "${current##*
++}" ] || return 74
++	fi
++	fit_check_image "$image" || return 74
++}
++
++xr_release_fit() {
++	local n block="ubiblock${ubi#ubi}_0" path number holders i=0
++	xr_backing || return 1
++	for n in fit0 fitrw "$block"; do
++		path="/sys/class/block/$n"
++		[ -e "$path" ] || continue
++		number="$(cat "$path/dev")" && [ -b "/dev/$n" ] &&
++			[ "$(stat -Lc '%t:%T' "/dev/$n")" = "$(printf '%x:%x' "${number%:*}" "${number#*:}")" ] &&
++			holders="$(ls -A "$path/holders")" && [ -z "$holders" ] &&
++			awk -v d="$number" '$3==d {busy=1} END{exit busy}' /proc/self/mountinfo || return 1
++		[ "$n" = "$block" ] || [ "$path/device" -ef "/sys/devices/platform/fitblk/$n" ] || return 1
++	done
++	for n in fit0 fitrw; do
++		[ ! -e "/sys/class/block/$n" ] || fitblk "/dev/$n" || return 1
++	done
++	while [ -e /sys/devices/platform/fitblk/lower_dev ]; do
++		[ "$i" -lt 5 ] || return 1
++		sleep 1
++		i=$((i + 1))
++	done
++	if [ -e "/sys/class/block/$block" ]; then
++		[ "/sys/class/block/$block" -ef "/sys/class/ubi/${ubi}_0/$block" ] &&
++			ubiblock -r "/dev/${ubi}_0" || return 1
++	fi
++	[ ! -e "/sys/class/block/$block" ]
++}
++
++xr_idle_volumes() {
++	local fd n devno fitno datano=
++	# UBIFS keeps the UBI volume open even when a lazy-detached mount is
++	# no longer visible in mountinfo. Its kernel instance stays until teardown.
++	for n in "${ubi}_0" "${ubi}_4"; do
++		[ ! -e "/sys/fs/ubifs/$n" ] || return 1
++	done
++	awk -v u="$ubi" '$0 ~ / - ubifs / && ($0 ~ (" "u":(fit|rootfs_data) ") ||
++		$0 ~ (" (/dev/)?"u"_(0|4) ") || $0 ~ / ubi:(fit|rootfs_data) /) {busy=1}
++		END{exit busy}' /proc/self/mountinfo || return 1
++	fitno="$(stat -Lc '%t:%T' "/dev/${ubi}_0")" || return 1
++	if [ -e "/dev/${ubi}_4" ]; then datano="$(stat -Lc '%t:%T' "/dev/${ubi}_4")" || return 1; fi
++	for fd in /proc/[0-9]*/fd/*; do
++		[ -c "$fd" ] || continue
++		devno="$(stat -Lc '%t:%T' "$fd" 2>/dev/null)" || { [ ! -e "$fd" ] && continue; return 1; }
++		[ "$devno" != "$fitno" ] && [ "$devno" != "$datano" ] || return 1
++	done
++}
++
++# Parse only literal integers. Bound the digit count before ash arithmetic.
++xr_data_limit() {
++	local value="$1" limit="$2" digits
++	case "$value" in
++		0x*) digits="${value#0x}"
++			case "$digits" in ''|*[!0-9a-fA-F]*) return 1;; esac;;
++		*) digits="$value"
++			case "$digits" in ''|*[!0-9]*) return 1;; esac;;
++	esac
++	while [ "${digits#0}" != "$digits" ]; do digits="${digits#0}"; done
++	[ -n "$digits" ] || return 1
++	case "$value" in
++		0x*) [ "${#digits}" -le 8 ] || return 1; value=$((0x$digits));;
++		*) [ "${#digits}" -le 10 ] || return 1; value="$digits";;
++	esac
++	[ "$value" -gt 0 ] && [ "$value" -le "$limit" ] || return 1
++	printf '%s\n' "$value"
++}
++
++xr_geometry() {
++	local sys="/sys/class/ubi/$ubi" free kernel data=0 blocks max value
++	leb="$(cat "$sys/eraseblock_size")" && free="$(cat "$sys/avail_eraseblocks")" &&
++		kernel="$(cat "${sys}_0/reserved_ebs")" || return 1
++	if [ -e "${sys}_4" ]; then data="$(cat "${sys}_4/reserved_ebs")" || return 1; fi
++	[ "$leb" -gt 0 ] && [ "$kernel" -gt 0 ] && [ "$free" -ge 0 ] && [ "$data" -ge 0 ] || return 1
++	blocks=$((free + kernel + data))
++	# Linux 6.18 ubifs-media.h: UBIFS_MIN_LEB_CNT is 17.
++	[ "$bytes" -le "$(( (blocks - 17) * leb ))" ] || return 1
++	max=$(( (blocks - (bytes + leb - 1) / leb) * leb ))
++	data_bytes=
++	if value="$(fw_printenv -n rootfs_data_max 2>/dev/null)"; then
++		data_bytes="$(xr_data_limit "$value" "$max")" || return 1
++		[ "$(( (data_bytes + leb - 1) / leb ))" -ge 17 ] || return 1
++	fi
++}
++
++xr_guard() {
++	[ "/proc/self/fd/6" -ef "/sys/class/ubi/$ubi" ] &&
++		[ "/proc/self/fd/7" -ef "/dev/${ubi}_1" ] &&
++		[ "/proc/self/fd/8" -ef "/dev/${ubi}_2" ] &&
++		[ "/proc/self/fd/9" -ef "/dev/${ubi}_3" ] &&
++		[ "$(xr_protected)" = "$held" ]
++}
++
++xr_install_fit() (
++	local image="$1" dir="${1%/*}" ubi=ubi0 held layout binding id bytes leb data_bytes target oldfit olddata
++	xr_stage_dir "$image" || return 74
++	binding="$(cat "$dir/binding")" || return 74
++	exec 3<"$image" 6<"/sys/class/ubi/$ubi" 7<"/dev/${ubi}_1" 8<"/dev/${ubi}_2" 9<"/dev/${ubi}_3" || return 74
++	held="$(xr_protected)" && layout="$(xr_layout)" && id="$(xr_image_id /proc/self/fd/3)" || return 74
++	[ "$binding" = "$layout
++$id" ] && [ "$(xr_image_id "$dir/source")" = "$id" ] && xr_guard &&
++		xr1710g_upgrade_ubi >/dev/null && fit_check_image /proc/self/fd/3 || return 74
++	oldfit="$(xr_volume "${ubi}_0" fit static)" || return 74
++	olddata=
++	if [ -e "/sys/class/ubi/${ubi}_4" ]; then
++		olddata="$(xr_volume "${ubi}_4" rootfs_data dynamic)" || return 74
++	fi
++	bytes="${id%% *}"
++	xr_geometry && xr_idle_volumes && xr_release_fit && xr_idle_volumes &&
++		[ "$(xr_layout)" = "$layout" ] && xr_guard || return 74
++	# Keep the verified inode open, remove its pathname before starting UBI I/O.
++	rm "$image" || return 74
++	: >"$dir/writing" || return 74
++	if [ -n "$olddata" ]; then
++		xr_guard && [ "$(xr_volume "${ubi}_4" rootfs_data dynamic)" = "$olddata" ] &&
++			ubirmvol "/dev/$ubi" --vol_id=4 || return 75
++	fi
++	xr_guard && [ "$(xr_volume "${ubi}_0" fit static)" = "$oldfit" ] &&
++		ubirmvol "/dev/$ubi" --vol_id=0 || return 75
++	xr_guard && ubimkvol "/dev/$ubi" --vol_id=0 --type=static -N fit -s "$bytes" || return 75
++	ubi_mknod "/sys/class/ubi/${ubi}_0" || return 75
++	target="$(xr_volume "${ubi}_0" fit static)" && xr_guard || return 75
++	[ "$(xr_volume "${ubi}_0" fit static)" = "$target" ] &&
++		ubiupdatevol "/dev/${ubi}_0" /proc/self/fd/3 || return 75
++	[ "$(cat "/sys/class/ubi/${ubi}_0/data_bytes")" = "$bytes" ] &&
++		[ "$(sha256sum <"/dev/${ubi}_0")" = "${id#* }  -" ] && xr_guard || return 75
++	if [ -n "$data_bytes" ]; then set -- -s "$data_bytes"; else set -- -m; fi
++	ubimkvol "/dev/$ubi" --vol_id=4 --type=dynamic -N rootfs_data "$@" || return 75
++	ubi_mknod "/sys/class/ubi/${ubi}_4" && xr_volume "${ubi}_4" rootfs_data dynamic >/dev/null &&
++		xr_guard && CI_DATA_UBIPART=ubi nand_do_restore_config && sync || return 75
++	rm "$dir/writing" || return 75
++)

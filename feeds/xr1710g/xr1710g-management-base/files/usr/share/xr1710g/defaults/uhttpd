@@ -1,0 +1,21 @@
+
+config uhttpd 'main'
+	option enabled '1'
+	list listen_https '0.0.0.0:443'
+	list listen_https '[::]:443'
+	option home '/www-xr'
+	option cgi_prefix '/cgi-bin'
+	list ucode_prefix '/api/manage=/usr/share/xr1710g/http.uc'
+	option cert '/etc/uhttpd.crt'
+	option key '/etc/uhttpd.key'
+	option no_dirlists '1'
+	option no_symlinks '1'
+	option rfc1918_filter '1'
+	option script_timeout '180'
+
+config cert 'defaults'
+	option days '397'
+	option key_type 'ec'
+	option ec_curve 'P-256'
+	option commonname 'XR1710G'
+

@@ -1,0 +1,5 @@
+# Runs after the backup is restored and before config_generate creates system.
+xr1710g_factory_time() {
+	[ -s /etc/config/system ] || (umask 077; : > /tmp/.xr1710g-factory-time)
+}
+boot_hook_add preinit_main xr1710g_factory_time

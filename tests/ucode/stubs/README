@@ -1,0 +1,3 @@
+Offline stand-ins for OpenWrt's native ucode modules (uci, ubus, nl80211,
+digest). Tests (and the syntax check) put this directory on the module search
+path; a test injects behaviour through the global STUB object. Never packaged.

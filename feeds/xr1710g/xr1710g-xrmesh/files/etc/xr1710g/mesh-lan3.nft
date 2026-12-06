@@ -1,0 +1,9 @@
+# Enable via a ruleset-append include only when untagged lan3 is a data uplink.
+destroy table bridge xrmesh_access
+table bridge xrmesh_access {
+	chain lan3_input {
+		type filter hook input priority -2; policy accept;
+		iifname "lan3" ether type != { ip, arp, ip6 } drop
+		iifname "lan3" meta l4proto tcp th dport { 22, 443 } drop
+	}
+}

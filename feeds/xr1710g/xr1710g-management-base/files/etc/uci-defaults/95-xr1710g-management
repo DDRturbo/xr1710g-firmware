@@ -1,0 +1,111 @@
+#!/bin/sh
+. /lib/functions.sh
+[ "$(board_name)" = gemtek,xr1710g-ubi ] || exit 1
+set -e
+umask 077
+defaults=/usr/share/xr1710g/defaults
+previous="$(uci -q get uhttpd.main.enabled)" || previous=
+restored_tls=
+cert=
+key=
+active_tls=0
+collect_https() {
+	local endpoints certificate private_key enabled
+	config_get endpoints "$1" listen_https
+	[ -n "$endpoints" ] || return 0
+	config_get_bool enabled "$1" enabled 1
+	[ "$enabled" != 1 ] || active_tls=1
+	config_get certificate "$1" cert /etc/uhttpd.crt
+	config_get private_key "$1" key /etc/uhttpd.key
+	if [ -z "$restored_tls" ]; then cert="$certificate"; key="$private_key"; fi
+	restored_tls="$restored_tls $endpoints"
+}
+config_load uhttpd
+config_foreach collect_https uhttpd
+if [ -n "$restored_tls" ]; then
+	mkdir -p /etc/xr1710g
+	if [ ! -e /etc/xr1710g/uhttpd-before-t4 ]; then
+		cp /etc/config/uhttpd /etc/xr1710g/.uhttpd-before-t4
+		chmod 0600 /etc/xr1710g/.uhttpd-before-t4
+		mv /etc/xr1710g/.uhttpd-before-t4 /etc/xr1710g/uhttpd-before-t4
+	fi
+	if [ "$active_tls" = 0 ] || ! /etc/init.d/uhttpd enabled; then previous=0; fi
+fi
+[ -n "$previous" ] || previous=1
+set -f
+# Leave the stock no-listener state in force while installing authentication
+# and the wired management rules.
+cp "$defaults/rpcd" /etc/config/.rpcd.t4
+mv /etc/config/.rpcd.t4 /etc/config/rpcd
+restored_dropbear=0
+if [ "$(uci -q get dropbear.main)" = dropbear ] &&
+   { [ "$(uci -q get dropbear.main.DirectInterface)" = lan ] || [ -e /etc/xr1710g/oobe-completed ]; }; then
+	restored_dropbear=1
+	for field in enable DirectInterface Port PasswordAuth RootPasswordAuth RootLogin LocalPortForward RemotePortForward; do
+		uci -q get "dropbear.main.$field" >/dev/null && continue
+		value=$(uci -c "$defaults" get "dropbear.main.$field") || exit 1
+		uci set "dropbear.main.$field=$value"
+	done
+	uci commit dropbear
+else
+	cp "$defaults/dropbear" /etc/config/.dropbear.t4
+	mv /etc/config/.dropbear.t4 /etc/config/dropbear
+fi
+rules=$(mktemp /etc/xr1710g/.management.XXXXXX) || exit 1
+if ! /usr/sbin/xr1710g-webctl render-ssh-rules >"$rules" ||
+   ! nft -c -f "$rules" || ! nft -f "$rules"; then
+	rm -f "$rules"
+	/etc/init.d/dropbear disable
+	uci set dropbear.main.enable=0
+	uci commit dropbear
+	exit 1
+fi
+mv "$rules" /etc/xr1710g/management.nft
+uci set firewall.xr1710g_management=include
+uci set firewall.xr1710g_management.type=nftables
+uci set firewall.xr1710g_management.position=ruleset-append
+uci set firewall.xr1710g_management.path=/etc/xr1710g/management.nft
+uci set firewall.xr1710g_management.enabled=1
+uci set firewall.xr1710g_rescue=rule
+uci set firewall.xr1710g_rescue.name='XR1710G wired rescue'
+uci set firewall.xr1710g_rescue.src=lan
+uci set firewall.xr1710g_rescue.proto=tcp
+uci set "firewall.xr1710g_rescue.dest_port=$(uci get dropbear.main.Port)"
+uci set firewall.xr1710g_rescue.target=ACCEPT
+uci commit firewall
+cp "$defaults/uhttpd" /etc/config/.uhttpd.t4
+mv /etc/config/.uhttpd.t4 /etc/config/uhttpd
+# Accepted certificate and key paths are confined to root-controlled storage.
+# uhttpd owns key loading. This script inspects path metadata only.
+if [ -n "$restored_tls" ] && /usr/sbin/xr1710g-webctl tls-addresses $restored_tls; then
+ uci delete uhttpd.main.listen_https
+ for address in $restored_tls; do uci add_list "uhttpd.main.listen_https=$address"; done
+ uci commit uhttpd
+fi
+if [ -n "$restored_tls" ] && /usr/sbin/xr1710g-webctl cert-paths "$cert" "$key"; then
+ uci set "uhttpd.main.cert=$cert"
+ uci set "uhttpd.main.key=$key"
+ uci commit uhttpd
+fi
+
+# Native 10_disable_services has already restored the init symlink state.
+if [ "$restored_dropbear" = 0 ]; then
+ if [ "$(uci get dropbear.main.enable)" = 1 ]; then
+  /etc/init.d/dropbear enable
+ else
+  /etc/init.d/dropbear disable
+ fi
+fi
+if [ -f /tmp/.xr1710g-factory-time ]; then
+	uci set 'system.@system[0].timezone=PST8PDT,M3.2.0,M11.1.0'
+	uci set 'system.@system[0].zonename=America/Los_Angeles'
+	uci commit system
+	rm -f /tmp/.xr1710g-factory-time
+fi
+if [ "$previous" = 0 ]; then
+	uci set uhttpd.main.enabled=0
+	uci commit uhttpd
+	/etc/init.d/uhttpd disable
+else
+	/etc/init.d/uhttpd enable
+fi

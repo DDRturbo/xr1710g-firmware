@@ -1,0 +1,66 @@
+diff --git a/package/network/services/uhttpd/Makefile b/package/network/services/uhttpd/Makefile
+index ba8233a..a9d1487 100644
+--- a/package/network/services/uhttpd/Makefile
++++ b/package/network/services/uhttpd/Makefile
+@@ -85,11 +85,18 @@ ifneq ($(CONFIG_USE_GLIBC),)
+   TARGET_CFLAGS += -D_DEFAULT_SOURCE
+ endif
+ 
++ifeq ($(CONFIG_TARGET_PROFILE),"DEVICE_gemtek_xr1710g-ubi")
++  define Uhttpd/board_defaults
++	$(SED) '/^[[:space:]]*list[[:space:]]\+listen_https\?[[:space:]]/d' $(1)/etc/config/uhttpd
++  endef
++endif
++
+ define Package/uhttpd/install
+ 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/config $(1)/usr/sbin
+ 	$(INSTALL_BIN) ./files/uhttpd.init $(1)/etc/init.d/uhttpd
+ 	$(INSTALL_CONF) ./files/uhttpd.config $(1)/etc/config/uhttpd
+ 	$(VERSION_SED_SCRIPT) $(1)/etc/config/uhttpd
++	$(call Uhttpd/board_defaults,$(1))
+ 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/uhttpd $(1)/usr/sbin/uhttpd
+ endef
+ 
+diff --git a/target/linux/airoha/an7581/base-files/etc/uci-defaults/89-xr1710g-web-defaults b/target/linux/airoha/an7581/base-files/etc/uci-defaults/89-xr1710g-web-defaults
+new file mode 100644
+index 0000000..8599875
+--- /dev/null
++++ b/target/linux/airoha/an7581/base-files/etc/uci-defaults/89-xr1710g-web-defaults
+@@ -0,0 +1,24 @@
++#!/bin/sh
++
++. /lib/functions.sh
++[ "$(board_name)" = gemtek,xr1710g-ubi ] || exit 0
++
++# A restored TLS instance keeps its owner's rc.d choice, including disabled.
++# Factory uhttpd is shipped without listener entries.
++configured=
++check_tls() {
++	local listeners address port
++	config_get listeners "$1" listen_https
++	for address in $listeners; do
++		port="${address##*:}"
++		case "$port" in ''|*[!0-9]*) continue;; esac
++		if [ "${#port}" -le 5 ] && [ "$port" -gt 0 ] && [ "$port" -le 65535 ]; then
++			configured=1
++			return
++		fi
++	done
++}
++set -f
++config_load uhttpd
++config_foreach check_tls uhttpd
++[ -n "$configured" ] || /etc/init.d/uhttpd disable
+diff --git a/target/linux/airoha/an7581/base-files/etc/uci-defaults/90-xr1710g-t1-defaults b/target/linux/airoha/an7581/base-files/etc/uci-defaults/90-xr1710g-t1-defaults
+index 4b078c6..dad994e 100644
+--- a/target/linux/airoha/an7581/base-files/etc/uci-defaults/90-xr1710g-t1-defaults
++++ b/target/linux/airoha/an7581/base-files/etc/uci-defaults/90-xr1710g-t1-defaults
+@@ -6,8 +6,3 @@
+ uci -q set 'firewall.@defaults[0].flow_offloading=0' || exit 1
+ uci -q set 'firewall.@defaults[0].flow_offloading_hw=0' || exit 1
+ uci -q commit firewall || exit 1
+-
+-# T1 ships the uhttpd package before the management service is configured.
+-uci -q delete uhttpd.main.listen_http || :
+-uci -q delete uhttpd.main.listen_https || :
+-uci -q commit uhttpd && /etc/init.d/uhttpd disable

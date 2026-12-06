@@ -1,0 +1,22 @@
+#!/bin/sh
+# Per-node physical/offline re-enrolment. No network caller can reach this command.
+set -eu
+umask 077
+[ "$#" = 0 ]
+[ "$(cat /etc/xrmesh/role)" = node ]
+[ ! -e /var/run/netns/xrmesh-control ]
+[ ! -e /etc/xr1710g/mesh-pending.wireless ]
+[ ! -e /var/run/xr1710g-mesh/request ]
+[ ! -e /etc/.xrmesh-next ]
+previous=$( /usr/sbin/xrmesh fingerprint /etc/xrmesh/identity.pem )
+old="/etc/xrmesh-commission/retired-$previous"
+[ ! -e "$old" ]
+/usr/sbin/xrmesh identity /etc/.xrmesh-next node
+cp /etc/xrmesh/gateway.pem /etc/.xrmesh-next/gateway.pem
+echo node >/etc/.xrmesh-next/role
+sync
+mv /etc/xrmesh "$old"
+if ! mv /etc/.xrmesh-next /etc/xrmesh; then mv "$old" /etc/xrmesh; exit 1; fi
+sync
+rm -f "$old/identity.key"
+/usr/sbin/xrmesh fingerprint /etc/xrmesh/identity.pem

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Offline maintenance only; withdraw code separately after restoring the confirmed role.
+set -eu
+umask 077
+[ "${1:-}" = restore-before-commissioning ] || exit 2
+[ ! -S /var/run/xrmesh-controller/admin.sock ]
+[ ! -e /var/run/netns/xrmesh-control ]
+[ ! -e /etc/xr1710g/mesh-pending.wireless ]
+[ ! -e /var/run/xr1710g-mesh/request ]
+dst=/etc/xrmesh-commission
+for n in network dhcp firewall wireless; do
+ [ -f "$dst/before/$n" ] && [ ! -L "$dst/before/$n" ]
+done
+# Preserve subsequent owner edits before the explicitly requested profile restore.
+mkdir -p "$dst/before-withdrawal"
+for n in network dhcp firewall wireless; do
+ [ -e "$dst/before-withdrawal/$n" ] || cp -p "/etc/config/$n" "$dst/before-withdrawal/$n"
+ cp -p "$dst/before/$n" "/etc/config/.$n.xrmesh"
+ mv -f "/etc/config/.$n.xrmesh" "/etc/config/$n"
+done
+if [ -f /etc/xrmesh/role ]; then mv /etc/xrmesh/role "$dst/retired-role"; fi
+sync

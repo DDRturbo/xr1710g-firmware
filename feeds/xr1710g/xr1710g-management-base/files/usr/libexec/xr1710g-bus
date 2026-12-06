@@ -1,0 +1,10 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import * as ubus from 'ubus';
+if (length(ARGV) != 2) exit(2);
+let b = ubus.connect(), q = json(fs.stdin.read(16385));
+if (!b || type(q) != 'object') exit(1);
+let r = b.call(ARGV[0], ARGV[1], q);
+if (b.error(true)) exit(1);
+printf('%J\n', r ?? {});

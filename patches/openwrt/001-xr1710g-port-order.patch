@@ -1,0 +1,99 @@
+diff --git a/target/linux/airoha/an7581/base-files/etc/board.d/01_leds b/target/linux/airoha/an7581/base-files/etc/board.d/01_leds
+index c7defc6..1b4cbde 100644
+--- a/target/linux/airoha/an7581/base-files/etc/board.d/01_leds
++++ b/target/linux/airoha/an7581/base-files/etc/board.d/01_leds
+@@ -24,10 +24,10 @@ gemtek,w1700k-ubi)
+ 	ucidef_set_led_netdev "lan4-green" "lan4" "green:lan-4" "lan4" "link_1000 tx rx"
+ 	;;
+ gemtek,xr1710g-ubi)
+-	ucidef_set_led_netdev "lan3-amber" "lan3" "mt7530-0:09:amber:lan-3" "lan3" "link_10 link_100"
+-	ucidef_set_led_netdev "lan3-green" "lan3" "mt7530-0:09:green:lan-3" "lan3" "link_1000 tx rx"
+-	ucidef_set_led_netdev "lan4-amber" "lan4" "mt7530-0:0a:amber:lan-4" "lan4" "link_10 link_100"
+-	ucidef_set_led_netdev "lan4-green" "lan4" "mt7530-0:0a:green:lan-4" "lan4" "link_1000 tx rx"
++	ucidef_set_led_netdev "lan2-amber" "lan2" "mt7530-0:09:amber:lan-2" "lan2" "link_10 link_100"
++	ucidef_set_led_netdev "lan2-green" "lan2" "mt7530-0:09:green:lan-2" "lan2" "link_1000 tx rx"
++	ucidef_set_led_netdev "lan3-amber" "lan3" "mt7530-0:0a:amber:lan-3" "lan3" "link_10 link_100"
++	ucidef_set_led_netdev "lan3-green" "lan3" "mt7530-0:0a:green:lan-3" "lan3" "link_1000 tx rx"
+ 	;;
+ nokia,xg-040g-md|\
+ nokia,xg-040g-md-ubi)
+diff --git a/target/linux/airoha/an7581/base-files/etc/board.d/02_network b/target/linux/airoha/an7581/base-files/etc/board.d/02_network
+index b459757..32fea4b 100644
+--- a/target/linux/airoha/an7581/base-files/etc/board.d/02_network
++++ b/target/linux/airoha/an7581/base-files/etc/board.d/02_network
+@@ -14,10 +14,12 @@ an7581_setup_interfaces()
+ 	airoha,an7581-evb)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "eth1"
+ 		;;
+-	gemtek,w1700k-ubi|\
+-	gemtek,xr1710g-ubi)
++	gemtek,w1700k-ubi)
+ 		ucidef_set_interfaces_lan_wan "lan2 lan3 lan4" "wan"
+ 		;;
++	gemtek,xr1710g-ubi)
++		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
++		;;
+ 	nokia,valyrian)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 10g" "wan"
+ 		;;
+diff --git a/target/linux/airoha/dts/an7581-gemtek_xr1710g-ubi.dts b/target/linux/airoha/dts/an7581-gemtek_xr1710g-ubi.dts
+index 4457cf9..119d980 100644
+--- a/target/linux/airoha/dts/an7581-gemtek_xr1710g-ubi.dts
++++ b/target/linux/airoha/dts/an7581-gemtek_xr1710g-ubi.dts
+@@ -13,8 +13,20 @@
+ 	};
+ };
+ 
++&gdm4 {
++	openwrt,netdev-name = "lan1";
++};
++
++&gsw_port1 {
++	label = "lan2";
++};
++
++&gsw_port2 {
++	label = "lan3";
++};
++
+ &en7581_pinctrl {
+-	/* The lan3/lan4 LEDs are driven by the internal switch PHYs */
++	/* The lan2/lan3 LEDs are driven by the internal switch PHYs */
+ 	gswp1_led0_pins: gswp1-led0-pins {
+ 		mux {
+ 			function = "phy1_led0";
+@@ -53,7 +65,7 @@
+ 	status = "okay";
+ 	color = <LED_COLOR_ID_GREEN>;
+ 	function = LED_FUNCTION_LAN;
+-	function-enumerator = <3>;
++	function-enumerator = <2>;
+ 	active-low;
+ };
+ 
+@@ -61,7 +73,7 @@
+ 	status = "okay";
+ 	color = <LED_COLOR_ID_AMBER>;
+ 	function = LED_FUNCTION_LAN;
+-	function-enumerator = <3>;
++	function-enumerator = <2>;
+ 	active-low;
+ };
+ 
+@@ -74,7 +86,7 @@
+ 	status = "okay";
+ 	color = <LED_COLOR_ID_GREEN>;
+ 	function = LED_FUNCTION_LAN;
+-	function-enumerator = <4>;
++	function-enumerator = <3>;
+ 	active-low;
+ };
+ 
+@@ -82,6 +94,6 @@
+ 	status = "okay";
+ 	color = <LED_COLOR_ID_AMBER>;
+ 	function = LED_FUNCTION_LAN;
+-	function-enumerator = <4>;
++	function-enumerator = <3>;
+ 	active-low;
+ };

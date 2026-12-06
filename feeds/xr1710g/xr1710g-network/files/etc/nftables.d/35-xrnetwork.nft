@@ -1,0 +1,5 @@
+# Inside inet fw4. Run before the ordinary established-flow accept.
+chain xrnetwork_forward {
+    type filter hook forward priority -2; policy accept;
+    include "/etc/xr1710g/network-routed.nft"
+}

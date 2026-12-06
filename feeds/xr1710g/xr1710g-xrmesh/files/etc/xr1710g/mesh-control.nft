@@ -1,0 +1,13 @@
+# This ruleset belongs exclusively inside the two-port link-local control namespace.
+destroy table inet xrmesh_link
+table inet xrmesh_link {
+ chain output { type filter hook output priority 0; policy drop;
+  oifname { "wire", "radio" } ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
+  oifname { "wire", "radio" } ip6 saddr fe80::/10 ip6 daddr fe80::1710:1 tcp dport 9443 accept
+ }
+ chain input { type filter hook input priority 0; policy drop;
+  iifname { "wire", "radio" } ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
+  iifname { "wire", "radio" } ip6 saddr fe80::1710:1 ip6 daddr fe80::/10 tcp sport 9443 ct state established accept
+ }
+ chain forward { type filter hook forward priority 0; policy drop; }
+}

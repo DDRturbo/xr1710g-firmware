@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+START=08
+# Called by the stock S10 boot path after mount_root and before wifi discovery.
+xrmesh_restore_trial() {
+	local previous=/etc/xr1710g/mesh-pending.wireless
+	[ -e "$previous" ] || [ -L "$previous" ] || return 0
+	[ -f "$previous" ] && [ ! -L "$previous" ] && [ -s "$previous" ] &&
+		[ "$(stat -c '%u:%g:%a:%h' "$previous")" = 0:0:600:1 ] || return 1
+	mv -f "$previous" /etc/config/wireless && sync
+}
+
+boot() {
+	xrmesh_restore_trial && /usr/sbin/xrmesh-role recover || return 1
+	local live=/usr/share/ucode/wifi source=/usr/share/xrmesh/wifi n
+	(cd /rom/usr/share/ucode/wifi && sha256sum -c "$source/wifi-original.sha256" >/dev/null) || return 1
+	for n in common.uc supplicant.uc; do
+		cmp -s "$live/$n" "$source/$n" && continue
+		cmp -s "$live/$n" "/rom/usr/share/ucode/wifi/$n" || return 1
+		cp "$source/$n" "$live/.$n.mesh" && mv "$live/.$n.mesh" "$live/$n" || return 1
+	done
+}

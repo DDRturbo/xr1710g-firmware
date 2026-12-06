@@ -1,0 +1,50 @@
+--- a/package/network/config/firewall4/Makefile
++++ b/package/network/config/firewall4/Makefile
+@@ -5,7 +5,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=firewall4
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/firewall4.git
+@@ -43,6 +43,9 @@ endef
+ 
+ define Package/firewall4/install
+ 	$(CP) -a $(PKG_BUILD_DIR)/root/* $(1)/
++	$(INSTALL_DIR) $(1)/usr/libexec
++	mv $(1)/sbin/fw4 $(1)/usr/libexec/xr1710g-fw4
++	$(INSTALL_BIN) ./xr1710g-fw4 $(1)/sbin/fw4
+ endef
+ 
+ define Build/Compile
+--- /dev/null
++++ b/package/network/config/firewall4/xr1710g-fw4
+@@ -0,0 +1,26 @@
++#!/bin/sh
++# XR1710G Extension Contract v1 firewall4 wrapper.
++# Preserves extension-managed nftables tables when /etc/xr1710g/extension-active is present.
++set -eu
++active=/etc/xr1710g/extension-active
++hook=/usr/libexec/xr1710g-modules/on-fw4
++
++root_safe_file() {
++	[ -f "$1" ] && [ ! -L "$1" ] || return 1
++	local info uid mode
++	info=$(stat -c '%u:%a' "$1" 2>/dev/null) || return 1
++	uid=${info%%:*}
++	mode=${info#*:}
++	[ "$uid" = 0 ] && [ $((0$mode & 0022)) -eq 0 ]
++}
++
++if root_safe_file "$active"; then
++	for arg do [ "$arg" != flush ] || exit 1; done
++	if root_safe_file "$hook" && [ -x "$hook" ]; then
++		"$hook" "$@" || {
++			sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0
++			exit 1
++		}
++	fi
++fi
++exec /usr/libexec/xr1710g-fw4 "$@"

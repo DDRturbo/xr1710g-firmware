@@ -1,0 +1,8 @@
+{
+  "repo": "DDRturbo/xr1710g-firmware",
+  "channel": "latest",
+  "manifest_asset": "manifest.json",
+  "board": "gemtek,xr1710g-ubi",
+  "version": "base-1.0.1",
+  "source": "github"
+}

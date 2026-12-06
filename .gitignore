@@ -1,0 +1,36 @@
+# Secrets & signing keys (NEVER commit)
+*.sec
+*.key
+*.pem
+*.xrbak
+id_ed25519*
+id_rsa*
+
+# Build artifacts & release binaries (publish via GitHub Releases, not git)
+*.itb
+*.sig
+*.apk
+*.bin
+*.img
+*.squashfs
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.zip
+*.exe
+build/
+out/
+dist/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+node_modules/

@@ -1,0 +1,93 @@
+Subject: airoha: validate the fan controller and stop on write errors
+
+Use both the hwmon name and the board I2C device identity from T2 D10.
+Keep the T1 PWM curve and only re-enable automatic control when every
+setting was written successfully.
+
+---
+--- a/target/linux/airoha/an7581/base-files/etc/init.d/airoha_fan
++++ b/target/linux/airoha/an7581/base-files/etc/init.d/airoha_fan
+@@ -9,40 +9,61 @@
+
+ find_nct7802()
+ {
+-	for hwmon in /sys/class/hwmon/hwmon*; do
+-		if [ -f "$hwmon/name" ] && [ "$(cat "$hwmon/name" 2>/dev/null)" = "nct7802" ]; then
+-			echo "$hwmon"
+-			return
+-		fi
++	local candidate device
++
++	for candidate in /sys/class/hwmon/hwmon*; do
++		[ "$(cat "$candidate/name" 2>/dev/null)" = nct7802 ] || continue
++		device="$(readlink -f "$candidate/device")" || continue
++		case "$device" in
++		/sys/devices/*/1fbf8000.i2c0/i2c-0/0-002e)
++			printf '%s\n' "$candidate"
++			return 0
++			;;
++		esac
+ 	done
+-	echo "/sys/class/hwmon/hwmon5" # fallback
++
++	return 1
++}
++
++write_fan_setting()
++{
++	local path="$1" value="$2"
++
++	# tee propagates sysfs write errors to the caller.
++	if ! printf '%s\n' "$value" | tee "$path" >/dev/null; then
++		logger -t airoha_fan "Failed to write $value to $path. Fan configuration stopped."
++		return 1
++	fi
+ }
+
+ boot()
+ {
++	local hwmon
++
+ 	case $(board_name) in
+ 	gemtek,w1700k-ubi|\
+ 	gemtek,xr1710g-ubi)
+-		hwmon=$(find_nct7802)
++		if ! hwmon="$(find_nct7802)"; then
++			logger -t airoha_fan "NCT7802 at 1fbf8000.i2c0/0-002e not found. Fan configuration skipped."
++			return 1
++		fi
+
+-		# Temporarily disable automatic fan control to configure curve
+-		echo 1 > $hwmon/pwm1_enable
++		# Switch to manual mode while programming the curve.
++		write_fan_setting "$hwmon/pwm1_enable" 1 || return 1
+
+-		# Match trigger points from vendor firmware
+-		echo 40000 > $hwmon/pwm1_auto_point1_temp
+-		echo 50000 > $hwmon/pwm1_auto_point2_temp
+-		echo 60000 > $hwmon/pwm1_auto_point3_temp
+-		echo 70000 > $hwmon/pwm1_auto_point4_temp
+-		echo 80000 > $hwmon/pwm1_auto_point5_temp
++		write_fan_setting "$hwmon/pwm1_auto_point1_temp" 40000 || return 1
++		write_fan_setting "$hwmon/pwm1_auto_point2_temp" 50000 || return 1
++		write_fan_setting "$hwmon/pwm1_auto_point3_temp" 60000 || return 1
++		write_fan_setting "$hwmon/pwm1_auto_point4_temp" 70000 || return 1
++		write_fan_setting "$hwmon/pwm1_auto_point5_temp" 80000 || return 1
+
+-		# Match fan speed from vendor firmware
+-		echo 54  > $hwmon/pwm1_auto_point1_pwm
+-		echo 69  > $hwmon/pwm1_auto_point2_pwm
+-		echo 95  > $hwmon/pwm1_auto_point3_pwm
+-		echo 199 > $hwmon/pwm1_auto_point4_pwm
++		# The fifth PWM point is read-only.
++		write_fan_setting "$hwmon/pwm1_auto_point1_pwm" 54 || return 1
++		write_fan_setting "$hwmon/pwm1_auto_point2_pwm" 69 || return 1
++		write_fan_setting "$hwmon/pwm1_auto_point3_pwm" 95 || return 1
++		write_fan_setting "$hwmon/pwm1_auto_point4_pwm" 199 || return 1
+
+-		# Re-enable automatic fan control
+-		echo 2 > $hwmon/pwm1_enable
++		write_fan_setting "$hwmon/pwm1_enable" 2 || return 1
+ 		;;
+ 	esac
+ }

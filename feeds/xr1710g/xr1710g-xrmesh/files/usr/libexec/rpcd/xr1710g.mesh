@@ -1,0 +1,519 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import * as uci from 'uci';
+import * as ubus from 'ubus';
+import { sha256, sha256_file } from 'digest';
+
+const dir = '/var/run/xr1710g-mesh', state = dir + '/request';
+const claim = { owner: '', token: '' };
+const methods = { role:{}, set_role:{role:''}, inventory:{}, approve:{id:''}, remove:{id:''}, status: {}, preview: { owner:'', role:'', client_bands:'', ssid:'', key:'', backhaul:'', backhaul_key:'' },
+	apply: claim, confirm: claim, cancel: claim };
+const roles = ['off','node_fabric_wired','node_fabric_wds','standalone','gateway_wired','node_wired','gateway_mesh','node_mesh','gateway_wds','node_wds'];
+const front = 'xrmesh_ap', back = 'xrmesh_bh';
+const apSections = { '2g':front, '5g':'xrmesh_ap5', '6g':'xrmesh_ap6' };
+const names = { xrmesh_ap:'xrap0', xrmesh_ap5:'xrap5', xrmesh_ap6:'xrap6', xrmesh_bh:'xrbh0' };
+const pendingFile = '/etc/xr1710g/mesh-pending.wireless';
+let bus;
+function fail(msg) { die(msg); }
+function check(b, msg) { if (!b) fail(msg); }
+function invoke(obj, method, args) {
+	let r = bus.call(obj, method, args);
+	if (bus.error(true)) return null;
+	return r ?? {};
+}
+function rpc(obj, method, args) {
+	let r = invoke(obj, method, args);
+	check(r != null, obj + '_' + method + '_failed');
+	return r;
+}
+function config() { return uci.cursor('/etc/config', '/dev/null'); }
+function signature() {
+	let hashes = [];
+	for (let n in ['wireless','network','dhcp','firewall']) {
+		let digest = sha256_file('/etc/config/' + n);
+		check(digest,'config_unavailable');
+		push(hashes,digest);
+	}
+	return join(' ',hashes);
+}
+function list(v) { return type(v) == 'array' ? v : v ? [v] : []; }
+function full(s, pattern) {
+	let m = match(s, pattern);
+	return m && m[0] === s;
+}
+function output(cmd, limit) {
+	let p = fs.popen(cmd,'r'), raw = p?.read(limit + 1);
+	return p && p.close() == 0 && type(raw) == 'string' && length(raw) <= limit ? raw : null;
+}
+function check_plain_guard(c) {
+	let g = c.get_all('firewall','xrmesh_access');
+	check(g?.['.type'] == 'include' && g.type == 'nftables' && g.enabled == '1' &&
+	      g.position == 'ruleset-append' && g.path == '/etc/xr1710g/mesh-lan3.nft' &&
+	      sha256_file(g.path) == '5c0dff3d26f376394bc22b190b948e240b08e2add7248ba01fb7c5dc6d1704d5','lan3_guard');
+	let raw = output('nft -y -n list chain bridge xrmesh_access lan3_input 2>/dev/null',2048);
+	let expected = 'table bridge xrmesh_access { chain lan3_input { type filter hook input priority -2; policy accept; ' +
+		'iifname "lan3" ether type != { 0x0800, 0x0806, 0x86dd } drop iifname "lan3" tcp dport { 22, 443 } drop } }';
+	check(raw && trim(replace(raw,/[ \t\r\n]+/g,' ')) === expected,'lan3_guard_inactive');
+}
+function check_six(radio) {
+	let board = json(fs.readfile('/etc/board.json') ?? '{}'), phy = board?.wlan?.phy0;
+	let slot = filter(phy?.info?.radios ?? [], (v) => ''+v.index === radio.radio && v.bands?.['6G']);
+	check(phy?.path && phy.path === radio.path && length(slot) == 1 &&
+		index(phy.info.bands?.['6G']?.modes ?? [],radio.htmode) >= 0 &&
+		full(radio.htmode ?? '',/^(HE|EHT)(20|40|80|160)$/) &&
+		(radio.he_6ghz_reg_pwr_type ?? '0') == '0' && (radio.reg_power_type ?? '0') == '0', 'six_ghz_hardware');
+	let reg = output('iw reg get 2>/dev/null',32768), countries = 0;
+	for (let l in split(reg ?? '', '\n')) {
+		let m = match(trim(l),/^country ([A-Z0-9]{2}):/);
+		if (m) { check(m[1] === radio.country,'six_ghz_regulatory'); countries++; }
+	}
+	check(countries && full(radio.channel ?? '',/^[0-9]{1,3}$/),'six_ghz_regulatory');
+	let ch = +radio.channel, width = +replace(radio.htmode,/^[A-Z]+/,'');
+	check(ch >= 1 && ch <= 233 && (ch-1)%4 == 0,'six_ghz_channel');
+	let count = width/20, first = 1 + int((ch-1)/(4*count))*4*count;
+	let info = output('iw phy phy0 info 2>/dev/null',196608), allowed = {};
+	for (let line in split(info ?? '','\n')) {
+		let m = match(trim(line),/^\* ([0-9]+)(\.0)? MHz \[([0-9]+)\] \([-0-9.]+ dBm\)( \(indoor only\))?$/);
+		if (m && +m[1] == 5950+5*(+m[3])) allowed[m[3]] = true;
+	}
+	for (let i = 0; i < count; i++) check(allowed[''+(first+4*i)],'six_ghz_channel');
+}
+function management_guard(c) {
+	let guard = c.get_all('firewall','xr1710g_management');
+	check(guard?.type == 'nftables' && guard.enabled == '1' && guard.position == 'ruleset-append' &&
+	      guard.path == '/etc/xr1710g/management.nft' && system(['/usr/sbin/xr1710g-webctl','management-rules'])==0, 'management_policy');
+}
+function clean_deltas() {
+	for (let n in ['wireless','network','dhcp','firewall'])
+		if (fs.stat('/tmp/.uci/'+n)?.size) return false;
+	return true;
+}
+function check_bridge(plan) {
+	let mgmt = fs.lsdir('/sys/class/net/br-lan/brif');
+	check(mgmt && index(mgmt,'lan2') >= 0,'live_recovery_path');
+	if (plan.fabric) {
+		check(system('/usr/bin/ucode /usr/share/xrmesh/fabric.uc') == 0,'fabric_topology');
+		check(system('/usr/sbin/xrmesh check-ports') == 0,'live_backhaul_loop');
+	} else if (plan.node) {
+		let members = fs.lsdir('/sys/class/net/br-xr/brif');
+		check(length(mgmt) == 1 && type(members) == 'array','live_node_topology');
+		for (let p in members) {
+			if (p == plan.wire || index(['xrap0','xrap5','xrap6'],p) >= 0) continue;
+			check(!plan.wire && p == 'xrbh0','live_backhaul_loop');
+		}
+		if (plan.wire) check(index(members,plan.wire) >= 0,'live_backhaul_missing');
+	} else if (plan.wire) {
+		check(index(mgmt,plan.wire) >= 0 && index(mgmt,plan.wire == 'lan3' ? 'lan3.171':'lan3') < 0,'live_backhaul_loop');
+	}
+}
+function check_live(plan) {
+	let c = config();
+	if (length(keys(plan.ifaces))) { management_guard(c); check_bridge(plan); }
+	if (plan.plain_gateway) check_plain_guard(c);
+	if (plan.ifaces[apSections['6g']]) check_six(c.get_all('wireless',plan.radios['6g']));
+}
+function radio_on(plan, n) {
+	for (let k,v in plan.ifaces) if (v.device === n) return true;
+	return false;
+}
+function protected_plan(q) {
+	let c = config(), radios = {}, sections = c.get_all('wireless');
+	check(trim(fs.readfile('/tmp/sysinfo/board_name') ?? '') == 'gemtek,xr1710g-ubi', 'wrong_board');
+	check(c.get('firewall','@defaults[0]','flow_offloading') === '0' &&
+	      c.get('firewall','@defaults[0]','flow_offloading_hw') === '0', 'offload_policy');
+	check(sections && clean_deltas(), 'wireless_busy');
+	let marker = '/etc/xr1710g/factory-wifi.sha256', st = fs.lstat(marker);
+	let factory = st?.type == 'file' && st.uid == 0 && st.mode == 0600 && st.nlink == 1 &&
+		trim(fs.readfile(marker, 66) ?? '') === sha256_file('/etc/config/wireless');
+	let factoryAPs = [];
+	for (let name, s in sections) {
+		if (s['.type'] == 'wifi-device') {
+			check(index(['2g','5g','6g'],s.band) >= 0 && !radios[s.band] && s.type == 'mac80211', 'radio_layout');
+			radios[s.band] = name;
+		} else if (exists(names,name)) {
+			check(s['.type'] == 'wifi-iface' && s.xrmesh_managed === '1', 'foreign_interface');
+		} else {
+			if (factory && s['.type'] == 'wifi-iface' && s.mode == 'ap' && s.disabled != '1')
+				push(factoryAPs, name);
+			else check(s['.type'] == 'wifi-iface' && s.disabled === '1', 'foreign_interface');
+		}
+	}
+	check(length(keys(radios)) == 3, 'radio_layout');
+	let file = fs.lstat('/etc/config/wireless');
+	check(file?.type == 'file' && file.uid == 0 && file.gid == 0 && file.mode == 0600,'private_wireless_required');
+	let mode = split(q.role,'_')[1], node = index(q.role,'node_') == 0;
+	let fabric = index(q.role,'node_fabric_') == 0;
+	if (fabric) mode = split(q.role,'_')[2];
+	let network = c.get_all('network'), bridges = {};
+	check(c.get('network','lan','device') === 'br-lan', 'recovery_path');
+	for (let n, s in network) {
+		if (s['.type'] != 'device' || s.type != 'bridge') continue;
+		check(!exists(bridges,s.name), 'ambiguous_bridge');
+		bridges[s.name] = list(s.ports);
+	}
+	check(index(bridges['br-lan'] ?? [],'lan2') >= 0, 'recovery_path');
+	let plan = { radios, ifaces:{}, factoryAPs };
+	if (q.role == 'off') return plan;
+	let wired = mode == 'wired', radio_backhaul = mode == 'mesh' || mode == 'wds';
+	if (fabric) {
+		plan.fabric = true;
+	} else if (node) {
+		check(length(bridges['br-lan']) == 1 && exists(bridges,'br-xr') &&
+		      c.get('network','xrdata','proto') === 'none' &&
+		      c.get('network','xrdata','device') === 'br-xr', 'node_topology');
+		let ports = bridges['br-xr'];
+		plan.node = true;
+		if (wired) plan.wire = ports[0];
+		check(wired ? (length(ports) == 1 && index(['lan3','lan3.171'],ports[0]) >= 0) : !length(ports), 'backhaul_loop');
+		for (let br, members in bridges) if (br != 'br-xr' && br != 'br-lan')
+			for (let port in members) check(index(['lan2','lan3','lan3.171'],port) < 0,'backhaul_loop');
+		for (let n, s in network)
+			check(s['.type'] != 'interface' || s.device != 'br-xr' || n == 'xrdata', 'node_topology');
+		for (let n, s in c.get_all('dhcp'))
+			check(s['.type'] != 'dhcp' || s.interface != 'xrdata' ||
+				(s.ignore === '1' && (s.ra ?? 'disabled') == 'disabled' &&
+				(s.dhcpv6 ?? 'disabled') == 'disabled' && (s.ndp ?? 'disabled') == 'disabled'), 'node_dhcp');
+	} else {
+		check(c.get('network','lan','proto') == 'static' && c.get('dhcp','lan','interface') == 'lan' &&
+		      (c.get('dhcp','lan','ignore') ?? '0') == '0', 'gateway_dhcp');
+		let dhcp = c.get_all('dhcp'), lan = dhcp?.lan;
+		for (let n,s in dhcp) if (s['.type'] == 'dhcp' && s.interface == 'lan')
+			check(n == 'lan','gateway_dhcp');
+		check((lan?.ndp ?? 'disabled') == 'disabled','gateway_ra');
+		for (let k in ['ra','dhcpv6']) check(index(['disabled','server'],lan?.[k] ?? 'disabled') >= 0,'gateway_ra');
+		if (q.role != 'standalone') {
+			let plain = index(bridges['br-lan'],'lan3') >= 0, tagged = index(bridges['br-lan'],'lan3.171') >= 0;
+			check(!(plain && tagged) && (!wired || plain || tagged),'backhaul_loop');
+			// A wired leaf can remain attached even while another leaf uses wireless.
+			plan.plain_gateway = plain;
+			if (plain || tagged) plan.wire = plain ? 'lan3':'lan3.171';
+		}
+	}
+	let ap = sections[radios['2g']], bh = sections[radios['5g']];
+	check(full(ap.country ?? '', /^[A-Z]{2}$/) && ap.country != '00', 'regulatory_domain');
+	for (let band, n in radios) {
+		let device = sections[n], country = device.country;
+		check(!device.hostapd_options && !device.wpa_supplicant_options &&
+		      (!device.country_code || device.country_code === country), 'radio_overrides');
+		// The frozen hostapd renderer reads all configured radio country fields.
+		if (country) check(country === ap.country, 'regulatory_domain');
+		if (index(split(q.client_bands,'+'),band) >= 0) check(country === ap.country,'regulatory_domain');
+	}
+	if (radio_backhaul) check(bh.country === ap.country && index(['36','40','44','48'],bh.channel) >= 0, 'backhaul_channel');
+	let common = { network:node ? 'xrdata':'lan', xrmesh_managed:'1', xrmesh_role:q.role,
+		disabled:'0', encryption:'sae', ieee80211w:'2' };
+	let mac = trim(fs.readfile('/sys/class/net/lan2/address') ?? '');
+	check(full(mac,/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/), 'node_identity');
+	for (let band in split(q.client_bands,'+')) {
+		let section = apSections[band];
+		plan.ifaces[section] = { ...common, device:radios[band], mode:'ap', ifname:names[section],
+		ssid:q.ssid, key:q.key, ieee80211k:'1', rrm_neighbor_report:'1', rrm_beacon_report:'1',
+		bss_transition:'1', ieee80211r:'1', ft_over_ds:'0', ft_psk_generate_local:'0',
+		nas_identifier:join('',split(mac,':')) + band };
+	}
+	check_live(plan);
+	if (radio_backhaul) {
+		let b = {...common, device:radios['5g'], ifname:'xrbh0', key:q.backhaul_key};
+		if (fabric) b.network = 'xrstandby';
+		if (mode == 'mesh') {
+			b.mode = 'mesh'; b.mesh_id = q.backhaul; b.mesh_fwding = node ? '0':'1';
+		} else {
+			b.mode = node ? 'sta':'ap'; b.ssid = q.backhaul; b.wds = '1';
+		}
+		plan.ifaces[back] = b;
+	}
+	return plan;
+}
+function validate(q) {
+	check(index(roles,q.role) >= 0, 'invalid_argument');
+	let wireless = match(q.role,/_(mesh|wds)$/);
+	let choices = wireless ? ['2g','2g+6g'] : ['2g','5g','2g+5g','2g+6g','5g+6g','2g+5g+6g','6g'];
+	check(q.role == 'off' ? q.client_bands === '' : index(choices,q.client_bands) >= 0,'client_bands');
+	for (let k in ['ssid','backhaul','key','backhaul_key']) {
+		let needed = q.role != 'off' && (index(k,'backhaul') != 0 || wireless);
+		if (!needed) check(q[k] === '', 'invalid_argument');
+		else check(full(q[k], index(k,'key') >= 0 ? /^[A-Za-z0-9._@+-]{16,63}$/ : /^[A-Za-z0-9._-]{1,32}$/), 'invalid_argument');
+	}
+	if (q.backhaul) check(q.backhaul != q.ssid && q.backhaul_key != q.key, 'separate_credentials');
+}
+function stage(sid, plan) {
+	let c = config(), base = { ubus_rpc_session:sid, config:'wireless' };
+	for (let n in plan.factoryAPs)
+		if (length(keys(plan.ifaces))) rpc('uci','set',{...base,section:n,values:{disabled:'1'}});
+	for (let n in keys(names)) {
+		if (c.get('wireless',n)) rpc('uci','delete',{...base,section:n});
+		if (plan.ifaces[n]) rpc('uci','add',{...base,name:n,type:'wifi-iface',values:plan.ifaces[n]});
+	}
+	for (let band, n in plan.radios) {
+		let enabled = radio_on(plan,n);
+		rpc('uci','set',{...base,section:n,values:{disabled:enabled ? '0':'1'}});
+	}
+}
+function matches(plan) {
+	let c = config();
+	for (let n in keys(names)) {
+		let s = c.get_all('wireless',n), want = plan.ifaces[n];
+		if (!want) { if (s) return false; continue; }
+		for (let k,v in want) {
+			let actual = k == 'key' ? sha256(s?.key) : s?.[k];
+			if (actual !== v) return false;
+		}
+	}
+	for (let band,n in plan.radios) {
+		let on = radio_on(plan,n);
+		if (c.get('wireless',n,'disabled') !== (on ? '0':'1')) return false;
+	}
+	return true;
+}
+function peers(ifname, mode) {
+	// Only fixed manager-owned interface names may reach iw.
+	if (index(values(names),ifname) < 0) return null;
+	let p = fs.popen('iw dev '+ifname+' station dump 2>/dev/null','r');
+	let raw = p?.read(65537);
+	if (!p || p.close() != 0 || length(raw) > 65536) return null;
+	let rows = [], station;
+	for (let l in split(raw ?? '','\n')) {
+		let m = match(l,/^Station ([0-9a-fA-F:]{17}) \(on /);
+		if (m) { station = {mac:m[1],authorized:null,mesh_plink:null,signal_dbm:null}; push(rows,station); }
+		else if (station) {
+			let a = match(trim(l),/^authorized:\s+(yes|no)$/);
+			let b = match(trim(l),/^mesh plink:\s+([A-Z_]+)$/);
+			let dbm = match(trim(l),/^signal:\s+(-?[0-9]+).* dBm$/);
+			if (dbm && +dbm[1] >= -127 && +dbm[1] <= 0) station.signal_dbm = +dbm[1];
+			if (a) station.authorized = a[1] == 'yes';
+			if (b && mode == 'mesh') station.mesh_plink = b[1];
+		}
+	}
+	return rows;
+}
+function observation(with_peers) {
+	let c = config(), live = bus.call('network.wireless','status',{}), radios = {}, interfaces = {};
+	let secs = c.get_all('wireless') ?? {};
+	let ready = type(live) == 'object';
+	for (let n,s in secs) {
+		if (s['.type'] != 'wifi-device') continue;
+		let v = live?.[n];
+		radios[s.band] = {configured_enabled:s.disabled != '1', up:v?.up, pending:v?.pending};
+		ready = ready && v?.up === (s.disabled != '1') && v?.pending === false && !v?.retry_setup_failed;
+	}
+	for (let n in keys(names)) {
+		let s = secs[n];
+		if (!s) continue;
+		let name = names[n], ok = false;
+		for (let v in (live?.[s.device]?.interfaces ?? [])) {
+			if (v.section != n || v.ifname != name) continue;
+			let cfg = v.config;
+			ok = cfg?.mode == s.mode && cfg?.key === s.key && cfg?.encryption == 'sae' &&
+				+cfg?.ieee80211w == 2 && length(list(cfg?.network)) == 1 &&
+				list(cfg?.network)[0] === s.network &&
+				(s.mode == 'mesh' ? cfg?.mesh_id === s.mesh_id : cfg?.ssid === s.ssid);
+			for (let k in ['ieee80211k','ieee80211r','bss_transition','mesh_fwding','wds'])
+				if (s[k] != null && (cfg?.[k] == null || +cfg[k] != +s[k])) ok = false;
+		}
+		let apEnabled = null;
+		if (s.mode == 'ap') {
+			let ap = invoke('hostapd.'+name,'get_status',{});
+			if (ap && type(ap.status) == 'string') apEnabled = ap.status == 'ENABLED' && ap.ssid === s.ssid;
+		}
+		ready = ready && ok && (s.mode != 'ap' || apEnabled === true);
+		interfaces[n] = {mode:s.mode, band:secs[s.device]?.band, purpose:n == back ? 'backhaul':'client', netifd_matches:ok, ap_enabled:apEnabled, stations:with_peers && ok ? peers(name,s.mode):null};
+	}
+	for (let dev, radio in (live ?? {})) {
+		for (let vif in (radio.interfaces ?? [])) {
+			if (vif.ifname && (!exists(names,vif.section) || !secs[vif.section] ||
+				secs[vif.section].device !== dev || names[vif.section] !== vif.ifname)) ready = false;
+		}
+	}
+	let other = false;
+	for (let n,s in secs) if (!exists(names,n) && s['.type'] == 'wifi-iface' &&
+		s.disabled != '1' && secs[s.device]?.disabled != '1') other = true;
+	let role = null, bands = [];
+	for (let band,n in apSections) if (secs[n]) { role = secs[n].xrmesh_role; push(bands,band); }
+	if (index(roles,role) < 0) role = other || length(keys(radios)) != 3 || length(bands) ? null : 'off';
+	let wired = role && match(role,/_wired$/), carrier = wired ? trim(fs.readfile('/sys/class/net/lan3/carrier') ?? '') : '';
+	let addr = trim(fs.readfile('/sys/class/net/lan2/address') ?? '');
+	return {role, local_lan2_mac:full(addr,/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) ? addr:null,
+		client_bands:bands, backhaul: wired ? 'ethernet' : !secs[back] ? null : secs[back].mode == 'mesh' ? '802.11s':'wds',
+		lan3_carrier:carrier == '1' ? true : carrier == '0' ? false : null, radios,interfaces,
+		service_ready:!!ready && length(keys(radios)) == 3, forwarding:null};
+}
+function save(s) {
+	let f = fs.open(state + '.new','w',0600), data = sprintf('%J',s);
+	check(f && f.write(data) == length(data) && f.close() && fs.rename(state+'.new',state),'state_io');
+}
+function arm_boot_recovery(raw, before) {
+	check(!fs.lstat(pendingFile),'recovery_required');
+	let tmp = pendingFile+'.new', f = fs.open(tmp,'w',0600);
+	check(f && f.write(raw) == length(raw) && f.close() && sha256_file(tmp) === split(before,' ')[0] &&
+		system('/bin/sync') == 0 && fs.rename(tmp,pendingFile) && system('/bin/sync') == 0,'state_io');
+}
+function drop(s) {
+	if (s.trial && fs.lstat(pendingFile))
+		check(fs.unlink(pendingFile) && system('/bin/sync') == 0,'recovery_required');
+	bus.call('session','destroy',{ubus_rpc_session:s.sid});
+	fs.unlink(state);
+	fs.unlink(dir+'/previous');
+}
+function rollback(s) {
+	let r = invoke('uci','rollback',{ubus_rpc_session:s.sid});
+	let prior = split(s.before,' ')[0], file = '/etc/config/wireless';
+	// rpcd can lose its RAM timer on restart. Only restore our checked, exact predecessor.
+	if (sha256_file(file) !== prior) {
+		check(sha256_file(dir+'/previous') === prior,'recovery_required');
+		check(!s.applied || sha256_file(file) === split(s.applied,' ')[0], 'recovery_required');
+		let work = fs.mkdtemp('/etc/config/.xrmesh-XXXXXX');
+		check(work,'recovery_required');
+		let path = work+'/wireless', tmp = fs.open(path,'w',0600);
+		let raw = fs.readfile(dir+'/previous');
+		let valid = tmp && raw != null && tmp.write(raw) == length(raw) && tmp.close() &&
+			sha256_file(path) === prior && fs.rename(path,file);
+		fs.unlink(path); fs.rmdir(work);
+		check(valid,'recovery_required');
+	}
+	let reload = invoke('network','reload',{});
+	check(sha256_file(file) === prior,'recovery_required');
+	let result={restored_config:true,reload_requested:reload != null,native_rollback:r != null};
+	if (r == null && reload == null) {
+		s.recovery_required=true; save(s);
+		return {...result,ok:false,error:'recovery_required'};
+	}
+	drop(s);
+	return {...result,ok:true};
+}
+function handle(m,q) {
+	check(type(q) == 'object','invalid_argument');
+	if (m == 'preview' && !exists(q,'client_bands')) q.client_bands =
+		q.role == 'off' ? '' : (q.role == 'standalone' || match(q.role ?? '',/_wired$/) ? '2g+5g':'2g');
+	check(length(keys(q)) == length(keys(methods[m])), 'invalid_argument');
+	for (let k in keys(methods[m])) check(type(q[k]) == 'string','invalid_argument');
+	bus = ubus.connect();
+	check(bus,'service_unavailable');
+	if (m == 'role') {
+		let marker=fs.lstat('/etc/xrmesh/role'), raw=trim(fs.readfile('/etc/xrmesh/role',32) ?? '');
+		let c=config(), node=!!c.get('network','xrdata');
+		let leafRadio=length(filter(values(c.get_all('wireless') ?? {}),v=>index(v.xrmesh_role ?? '','node_')==0))>0;
+		let role='unknown';
+		if(raw=='node' && node) role='leaf';
+		if(!node && !leafRadio && !fs.stat('/sys/class/net/br-xr') && c.get('network','wan','device')=='wan' &&
+			c.get('network','lan','device')=='br-lan' && (raw=='gateway' || (!marker && !fs.lstat('/etc/xrmesh-commission')))) role='gateway';
+		if (fs.lstat('/etc/xrmesh-switch/in-progress')) role='unknown';
+		return {ok:role!='unknown',role,commissioned:!!marker};
+	}
+	if (m=='set_role') {
+		check(index(['gateway','leaf'],q.role)>=0,'invalid_role');
+		check(system(['/usr/sbin/xrmesh-role',q.role])==0,'role_change_refused');
+		return handle('role',{});
+	}
+	if (m=='inventory' || m=='approve' || m=='remove') {
+		if (m!='inventory') check(full(q.id,/^[0-9a-f]{64}$/),'invalid_identity');
+		if (m=='inventory') {
+			let raw=output("printf '{}' | /usr/sbin/xrmesh admin inventory",131072);
+			check(raw,'controller_unavailable');
+			return {ok:true,inventory:json(raw)};
+		}
+		let result=fs.popen('/usr/sbin/xrmesh admin '+m+' >/dev/null','w');
+		check(result && result.write(sprintf('%J',{ID:q.id})) && result.close()==0,'operation_failed');
+		return {ok:true};
+	}
+	if (m == 'status') {
+		let pending = fs.stat(state) ? json(fs.readfile(state,16384)) : null;
+		let left = pending ? pending.until-clock(true)[0] : 0;
+		if (left < 0) left = 0;
+		let marker = !!fs.lstat(pendingFile);
+		let receipt = fs.stat(dir+'/confirmed') ? json(fs.readfile(dir+'/confirmed',1024)) : null;
+		return {ok:true,...observation(true),pending_id:pending?.id,
+			last_confirmed_id:receipt && receipt.revision === signature() ? receipt.id : null,
+			boot_restore_armed:marker,change:pending?.recovery_required ? 'recovery_required' : pending ? (left ?
+			(pending.trial ? 'awaiting_confirmation':'preview') : 'expired'):(marker ? 'recovery_required':'idle'), remaining_s:left};
+	}
+	check(full(q.owner,/^[0-9a-f]{32}$/),'invalid_argument');
+	if (m == 'preview') validate(q);
+	else check(full(q.token,/^[0-9a-f-]{36}$/),'invalid_argument');
+	fs.mkdir(dir,0700);
+	let st = fs.lstat(dir);
+	check(st?.type == 'directory' && st.uid == 0 && st.mode == 0700,'state_io');
+	let lock = fs.open(dir+'/lock','a',0600);
+	check(lock && lock.lock('xn'),'busy');
+	let s = fs.stat(state) ? json(fs.readfile(state,16384)) : null, now = clock(true)[0];
+	if (s && s.until <= now) {
+		if (s.trial) {
+			let result=rollback(s);
+			if (!result.ok || m=='cancel') return result;
+		} else drop(s);
+		s = null;
+	}
+	if (m == 'preview') {
+		check(!s,'busy');
+		check(!fs.lstat(pendingFile),'recovery_required');
+		let before = signature(), plan = protected_plan(q);
+		let sid = rpc('session','create',{timeout:150}).ubus_rpc_session;
+		check(sid,'service_unavailable');
+		try {
+			rpc('session','grant',{ubus_rpc_session:sid,scope:'uci',objects:[['wireless','write']]});
+			stage(sid,plan);
+			for (let n,v in plan.ifaces) v.key = sha256(v.key);
+			check(!matches(plan),'unchanged');
+			let token = trim(fs.readfile('/proc/sys/kernel/random/uuid') ?? '');
+			check(length(token) == 36,'state_io');
+			let id = trim(fs.readfile('/proc/sys/kernel/random/uuid') ?? '');
+			check(length(id) == 36 && id !== token,'state_io');
+			save({sid,owner:q.owner,token,id,before,plan,until:now+60,trial:false});
+			return {ok:true,token,change_id:id,role:q.role,client_bands:q.client_bands,expires_in:60};
+		} catch (e) { bus.call('session','destroy',{ubus_rpc_session:sid}); die(e); }
+	}
+	check(s && s.owner === q.owner && s.token === q.token,'invalid_claim');
+	if (m == 'cancel') {
+		if (s.trial) return rollback(s);
+		drop(s); return {ok:true,cancelled:true};
+	}
+	if (m == 'confirm') {
+		check_live(s.plan);
+		check(s.trial && clean_deltas() && matches(s.plan) && signature() === s.applied && observation(false).service_ready,'not_ready');
+		rpc('uci','confirm',{ubus_rpc_session:s.sid});
+		drop(s);
+		let data = sprintf('%J',{id:s.id,revision:s.applied});
+		check(fs.writefile(dir+'/confirmed.new',data) == length(data) &&
+			fs.rename(dir+'/confirmed.new',dir+'/confirmed'),'receipt_unavailable');
+		return {ok:true,change_id:s.id,confirmed:true,forwarding:null};
+	}
+	check(!s.trial && signature() === s.before && clean_deltas(),'stale');
+	check_live(s.plan);
+	let previous = fs.readfile('/etc/config/wireless'), copy = fs.open(dir+'/previous','w',0600);
+	check(copy && previous != null && copy.write(previous) == length(previous) && copy.close() &&
+		sha256_file(dir+'/previous') === split(s.before,' ')[0], 'state_io');
+	// Record the owning SID before the native snapshot/timer can be armed.
+	s.trial = true; s.until = now+45; save(s);
+	arm_boot_recovery(previous,s.before);
+	let applied = invoke('uci','apply',{ubus_rpc_session:s.sid,rollback:true,timeout:45});
+	if (applied == null) {
+		if (sha256_file('/etc/config/wireless') === split(s.before,' ')[0]) drop(s);
+		else { let result=rollback(s); if(!result.ok)return result; }
+		fail('apply_rejected');
+	}
+	if (sha256_file('/var/run/rpcd/snapshot-files/wireless') !== split(s.before,' ')[0] ||
+	    !matches(s.plan) || invoke('network','reload',{}) == null) {
+		let result = rollback(s);
+		return {...result,ok:false,error:result.error??'apply_or_reload_failed'};
+	}
+	s.applied = signature();
+	if (substr(s.applied,65) !== substr(s.before,65)) {
+		let result = rollback(s);
+		return {...result,ok:false,error:result.error??'config_conflict'};
+	}
+	save(s);
+	return {ok:true,change_id:s.id,submitted:true,reload_requested:true,confirmed:false,expires_in:45};
+}
+if (length(ARGV) == 1 && ARGV[0] == 'list') { printf('%J\n',methods); exit(0); }
+if (length(ARGV) != 2 || ARGV[0] != 'call' || !exists(methods,ARGV[1])) exit(1);
+let reply;
+try {
+	let raw = fs.stdin.read(2049);
+	check(type(raw) == 'string' && length(raw) <= 2048,'invalid_argument');
+	let q; try { q = json(raw); } catch(e) { fail('invalid_argument'); }
+	reply = handle(ARGV[1],q);
+} catch(e) {
+	let msg = '' + e;
+	reply = {ok:false,error:match(msg,/^[a-z][a-z0-9_]{0,39}$/) ? msg:'internal_error'};
+}
+printf('%J\n',reply);

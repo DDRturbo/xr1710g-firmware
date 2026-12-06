@@ -1,0 +1,265 @@
+#!/bin/sh
+# Entry points: the wired lan2 SSH console, and the web console after its own signature,
+# board and protected-volume checks (started detached with -W). Both are re-checked here;
+# the installed release key authorizes the image.
+#
+# Exit codes (the web console shows a specific message for each):
+#   0 flashing handed to procd   2 usage          65 signature or image rejected
+#  70 other failure              74 a local extension is installed (only this case)
+#  75 busy / unconfirmed change  76 outcome unknown 77 entry channel not authorized
+set -eu
+umask 077
+check=0
+clean=0
+ticket=
+while [ "$#" -gt 0 ]; do
+ case "$1" in
+  -T) check=1;;
+  -n) clean=1;;
+  -W) [ "$#" -ge 2 ] || exit 2; ticket=$2; shift;;
+  -*) exit 2;;
+  *) break;;
+ esac
+ shift
+done
+[ "$#" -eq 2 ] || { echo 'Usage: xr1710g-sysupgrade [-T] [-n] IMAGE IMAGE.sig' >&2; exit 2; }
+[ "$(id -u)" = 0 ] && [ "$(cat /tmp/sysinfo/board_name)" = gemtek,xr1710g-ubi ] || exit 70
+# Web handoff: the authenticated management daemon (root) leaves a one-use ticket in a
+# root-only 0700 directory, naming the SHA-256 of the image it verified. Only root can
+# create it, so it cannot be forged by anything that could not already run this script.
+# Every other caller must prove a wired lan2 Dropbear session.
+handoff=/var/run/xr1710g-upgrade-handoff
+web_digest=
+if [ -n "$ticket" ]; then
+ case "$ticket" in *[!0-9a-f]*) exit 77;; esac
+ [ "${#ticket}" = 64 ] || exit 77
+ [ -d "$handoff" ] && [ ! -L "$handoff" ] && [ "$(stat -c '%u:%a' "$handoff")" = 0:700 ] || exit 77
+ t="$handoff/$ticket"
+ [ -f "$t" ] && [ ! -L "$t" ] && [ "$(stat -c '%u:%a:%h:%s' "$t")" = 0:600:1:65 ] || exit 77
+ web_digest=$(head -c 64 "$t")
+ rm -f "$t" || exit 77
+ case "$web_digest" in *[!0-9a-f]*) exit 77;; esac
+ [ "${#web_digest}" = 64 ] || exit 77
+else
+ /usr/libexec/xr1710g-extension-channel || exit 77
+fi
+[ -d /etc/xrmesh-switch ] || exit 70
+exec 9</etc/xrmesh-switch
+flock -nx 9 || exit 75
+pending=/tmp/xr1710g-upgrade-unresolved
+# Also recognize an unresolved handoff from the previous wrapper.
+for marker in "$pending" /lib/upgrade/keep.d/xr1710g-compat; do
+ if [ -e "$marker" ] || [ -L "$marker" ]; then echo 'Previous upgrade unresolved' >&2; exit 75; fi
+done
+db=/lib/apk/db/installed
+[ -r "$db" ] && grep -Fqx 'P:kernel' "$db" || exit 70
+for marker in /etc/xr1710g/extension-active /usr/libexec/xr1710g-modules/extension-installed; do
+ [ ! -e "$marker" ] && [ ! -L "$marker" ] || { echo 'Local extension installed' >&2; exit 74; }
+done
+if [ -n "$(ls -A /etc/xr1710g/extension.d 2>/dev/null)" ]; then echo 'Local extension installed' >&2; exit 74; fi
+[ -f "$1" ] && [ -f "$2" ] || exit 70
+dir=$(mktemp -d /tmp/xr-signed.XXXXXX) || exit 70
+owned=0
+published=0
+staged=
+cleanup() {
+ local rc=$?
+ trap - EXIT HUP INT TERM
+ set +e
+ [ -z "$staged" ] || platform_discard_image "$staged"
+ [ "$published" = 0 ] || rm -f /tmp/sysupgrade.tgz
+ rm -rf "$dir"
+ [ "$owned" = 0 ] || rmdir "$pending"
+ case "$rc" in 0|65|74|75|77) exit "$rc";; *) exit 70;; esac
+}
+# Defer a signal until the corresponding resource has a recorded owner.
+begin_transfer() {
+ interrupted=0
+ trap 'interrupted=1' HUP INT TERM
+}
+end_transfer() {
+ trap 'exit 70' HUP INT TERM
+ [ "$interrupted" = 0 ] || exit 70
+}
+trap cleanup EXIT
+trap 'exit 70' HUP INT TERM
+if [ "$clean" = 0 ]; then
+ for kind in network mesh; do
+  state=/var/run/xr1710g-$kind
+  mkdir -m 0700 "$state" 2>/dev/null || [ -d "$state" ] || exit 70
+  [ ! -L "$state" ] && [ "$(stat -c '%u:%g:%a' "$state")" = 0:0:700 ] || exit 70
+  [ ! -L "$state/lock" ] && { [ ! -e "$state/lock" ] || [ -f "$state/lock" ]; } || exit 70
+ done
+ exec 8>>/var/run/xr1710g-network/lock
+ flock -nx 8 || exit 75
+ exec 7>>/var/run/xr1710g-mesh/lock
+ flock -nx 7 || exit 75
+ # A persisted request can outlive a failed journal or marker write.
+ if [ -e /var/run/xr1710g-network/request ]; then
+  phase=$(jsonfilter -i /var/run/xr1710g-network/request -e '@.phase') || exit 70
+  case "$phase" in committed|rolled_back|preview) ;; *) exit 75;; esac
+ fi
+ if [ -e /var/run/xr1710g-mesh/request ]; then
+  trial=$(jsonfilter -i /var/run/xr1710g-mesh/request -e '@.trial') || exit 70
+  [ "$trial" = false ] || exit 75
+ fi
+ for marker in /etc/xr1710g/network-rollback/trial /etc/xr1710g/network-rollback/meta \
+   /etc/xr1710g/mesh-pending.wireless /etc/xrmesh-switch/in-progress; do
+  [ ! -e "$marker" ] && [ ! -L "$marker" ] || { echo 'Unconfirmed configuration change' >&2; exit 75; }
+ done
+fi
+# The native board writer checks the source again in stage2. Retain the sealed
+# source through dispatch. Its parent is root-only and no caller has a write FD.
+cp -- "$1" "$dir/image" && cp -- "$2" "$dir/sig" && chmod 0400 "$dir/image" "$dir/sig" || exit 70
+# A web ticket authorizes exactly the image the web console verified.
+if [ -n "$web_digest" ]; then
+ actual=$(sha256sum "$dir/image") || exit 70
+ [ "${actual%% *}" = "$web_digest" ] || exit 77
+fi
+/usr/bin/usign -V -q -p /etc/xr1710g/trust/firmware-release.pub -m "$dir/image" -x "$dir/sig" || exit 65
+/sbin/sysupgrade -T "$dir/image" || exit 65
+# UCI and the native upgrade libraries use unset optional variables.
+set +u
+. /lib/functions.sh
+keep_https() {
+ local cert key listeners name
+ config_get listeners "$1" listen_https
+ [ -n "$listeners" ] || return 0
+ config_get cert "$1" cert /etc/uhttpd.crt
+ config_get key "$1" key /etc/uhttpd.key
+ [ "$cert" != /etc/uhttpd.crt ] || [ "$key" != /etc/uhttpd.key ] || return 0
+ /usr/sbin/xr1710g-webctl cert-paths "$cert" "$key" || exit 70
+ for name in "$cert" "$key"; do
+  case "$name" in /etc/*) ;; *) exit 70;; esac
+  case "$name" in *[!a-zA-Z0-9_./+-]*) echo 'Unsupported HTTPS backup path' >&2; exit 70;; esac
+  printf '%s\n' "$name" || exit 70
+ done
+}
+if [ "$clean" = 0 ]; then
+ (config_load uhttpd && config_foreach keep_https uhttpd) >"$dir/extra" || exit 70
+fi
+[ "$check" = 0 ] || { echo VERIFIED_PRECHECK; exit 0; }
+begin_transfer
+mkdir -m 0700 "$pending" || exit 70
+owned=1
+end_transfer
+[ ! -L "$pending" ] && [ "$(stat -c '%u:%g:%a' "$pending")" = 0:0:700 ] || exit 70
+. /lib/functions/system.sh
+. /usr/share/libubox/jshn.sh
+# Load the same board and ramdisk helpers as /sbin/sysupgrade.
+include /lib/upgrade
+set -o pipefail
+export LC_ALL=C
+archive=/tmp/sysupgrade.tgz
+if [ "$clean" = 0 ]; then
+ keepdir=/lib/upgrade/keep.d
+ [ -d "$keepdir" ] && [ ! -L "$keepdir" ] && [ "$(stat -c %u "$keepdir")" = 0 ] || exit 70
+ sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' /etc/sysupgrade.conf "$keepdir"/* >"$dir/paths" || exit 70
+ cat "$dir/extra" >>"$dir/paths" || exit 70
+ cat >>"$dir/paths" <<'PATHS'
+/etc/ppp/xrwan.options
+/etc/xr1710g/network-routed.nft
+/etc/xr1710g/thermal-preset
+/etc/xr1710g/firmware-prefs.json
+/etc/xr1710g/ota-notifications
+/etc/xr1710g/fan-preset
+/etc/xr1710g/management.nft
+/etc/xrmesh/
+/etc/xrmesh-controller/
+/etc/xrmesh-commission/
+/etc/xr1710g/mesh-peer.pem
+/etc/xrmesh-switch/profile-node
+/etc/xrmesh-switch/profile-gateway
+/etc/xr1710g-recovery-recipient.pem
+/etc/xr1710g-recovery-preview.pub
+PATHS
+ # Expand shell patterns in each complete path without splitting on spaces.
+ # Keep find errors for existing roots fatal. Tar's -T is line-oriented.
+ (
+  IFS=
+  while read -r pattern || [ -n "$pattern" ]; do
+   case "$pattern" in /*) ;; *) exit 1;; esac
+   for path in $pattern; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    find "$path" \( -type f -o -type l \) -print0 || exit 1
+   done
+  done <"$dir/paths"
+ ) | while IFS= read -r -d '' name; do
+  case "$name" in *'
+'*) exit 1;; esac
+  printf '%s\n' "$name" || exit 1
+ done >"$dir/raw" || exit 70
+ for file in /lib/apk/packages/*.conffiles_static; do
+  [ -f "$file" ] || exit 70
+  while IFS= read -r row || [ -n "$row" ]; do
+   [ -n "$row" ] || continue
+   checksum=${row##* }; name=${row% *}
+   case "$name" in /*) ;; *) exit 70;; esac
+   [ -e "$name" ] || [ -L "$name" ] || continue
+   actual=$(busybox sha256sum <"$name") || exit 70
+   if [ "${actual%% *}" != "$checksum" ]; then printf '%s\n' "$name" >>"$dir/raw" || exit 70; fi
+  done <"$file"
+ done
+ generated=etc/uci-defaults/10_disable_services
+ sed -e 's,^/*,,' -e "\|^$generated\$|d" "$dir/raw" >"$dir/relative" || exit 70
+ sort -u "$dir/relative" >"$dir/list" || exit 70
+ # Independently check even a successful sorter against its entire input.
+ awk 'FILENAME==ARGV[1] {want[$0]=1;next} !($0 in want) || seen[$0]++ {bad=1}
+      END {for (n in want) if (!seen[n]) bad=1;exit bad}' "$dir/relative" "$dir/list" || exit 70
+ : >"$dir/services"
+ for service in /etc/init.d/*; do
+  if ! "$service" enabled >/dev/null 2>&1; then printf '%s disable\n' "$service" >>"$dir/services" || exit 70; fi
+ done
+ printf '\nexit 0\n' >>"$dir/services" || exit 70
+ disabled=$(cat "$dir/services") || exit 70
+ # tar_print_member in 7.3 pads by a full block on exact block lengths.
+ [ $(( ${#disabled} % 512 )) != 0 ] || disabled="$disabled "
+ mtime=$(date -r /etc/rc.d +%s) || exit 70
+ { tar_print_member "$generated" "$disabled" "$mtime" && tar c -C / -T "$dir/list"; } | gzip >"$dir/sysupgrade.tgz" || exit 70
+ gzip -t "$dir/sysupgrade.tgz" || exit 70
+ { cat "$dir/list" && printf '%s\n' "$generated"; } | sort >"$dir/expected" || exit 70
+ tar -tzf "$dir/sysupgrade.tgz" | sort >"$dir/actual" || exit 70
+ cmp -s "$dir/expected" "$dir/actual" || exit 70
+ begin_transfer
+ [ ! -d "$archive" ] && mv -f "$dir/sysupgrade.tgz" "$archive" || exit 70
+ published=1
+ end_transfer
+else
+ rm -f "$archive" || exit 70
+fi
+export SAVE_CONFIG=$((1-clean)) INTERACTIVE=0 VERBOSE=1 FORCE=0 IGNORE_MINOR_COMPAT=0
+begin_transfer
+validated=$(trap '' HUP INT TERM; exec /usr/libexec/validate_firmware_image "$dir/image" prepare) || exit 70
+json_load "$validated" || exit 70
+json_get_var staged upgrade_image || exit 70
+end_transfer
+json_get_var valid valid || exit 70
+[ "$valid" = 1 ] && [ -n "$staged" ] || exit 70
+# install_file may return false for a dependency already present in RAM_ROOT.
+install_bin /sbin/upgraded || :
+deps=$(libs /sbin/upgraded) || exit 70
+[ -n "$deps" ] || exit 70
+for src in /sbin/upgraded $deps; do
+ real=$(readlink -f "$src") || exit 70
+ [ -f "$real" ] && [ ! -L "$RAM_ROOT/$real" ] && [ -f "$RAM_ROOT/$real" ] &&
+  cmp -s "$real" "$RAM_ROOT/$real" || exit 70
+ if [ -L "$src" ]; then
+  [ -L "$RAM_ROOT/$src" ] && [ "$(readlink "$RAM_ROOT/$src")" = "$real" ] || exit 70
+ fi
+done
+[ ! -L "$RAM_ROOT/sbin/upgraded" ] && [ -x "$RAM_ROOT/sbin/upgraded" ] || exit 70
+json_init
+json_add_string prefix "$RAM_ROOT"
+json_add_string path "$staged"
+if [ "$clean" = 0 ]; then json_add_string backup "$archive"; fi
+json_add_string command /lib/upgrade/do_stage2
+json_add_object options
+json_add_int save_partitions 1
+json_add_int add_provisioning 1
+json_close_object
+payload=$(json_dump) || exit 70
+# From the first dispatch instruction, ownership may have moved to procd.
+trap - EXIT HUP INT TERM
+if ubus call system sysupgrade "$payload"; then exit 0; fi
+echo 'Upgrade outcome unknown. Preserve source and do not retry.' >&2
+exit 76

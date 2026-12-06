@@ -1,0 +1,114 @@
+#!/bin/sh
+# Local cold commissioning. No network calls, service start or wireless activation.
+set -eu
+umask 077
+role=${1:-}
+case "$role" in gateway|node) ;; *) exit 2;; esac
+[ "$(cat /tmp/sysinfo/board_name)" = gemtek,xr1710g-ubi ]
+[ ! -e /etc/xrmesh/role ] && [ ! -L /etc/xrmesh/role ] || exit 1
+for p in /etc/xr1710g/mesh-pending.wireless /etc/xr1710g/network-rollback/meta /etc/xr1710g/network-rollback/trial; do
+ [ ! -e "$p" ] && [ ! -L "$p" ] || exit 1
+done
+for n in network dhcp firewall wireless; do [ ! -s "/tmp/.uci/$n" ]; done
+i=0
+while uci -q get "wireless.@wifi-iface[$i]" >/dev/null; do
+ [ "$(uci -q get "wireless.@wifi-iface[$i].disabled" || :)" = 1 ] || exit 1
+ i=$((i+1))
+done
+[ "$(uci -q get network.lan.device)" = br-lan ]
+[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 0 ]
+[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = 0 ]
+dst=/etc/xrmesh-commission
+[ ! -e "$dst" ] && [ ! -L "$dst" ] || { echo "previous commissioning directory exists; inspect its before/config files" >&2; exit 1; }
+if [ "$role" = node ]; then
+ [ "$#" = 2 ]
+ # Leaf mode forbids active gateway-level local extension modules.
+ for p in /etc/xr1710g/extension-active /usr/libexec/xr1710g-modules/extension-installed; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "uninstall local extension before switching to leaf mode" >&2; exit 1; }
+ done
+ if [ -n "$(ls -A /etc/xr1710g/extension.d 2>/dev/null)" ]; then
+  echo "uninstall local extension before switching to leaf mode" >&2; exit 1
+ fi
+ # Only a public gateway certificate is accepted.
+ [ "$(head -1 "$2")" = "-----BEGIN CERTIFICATE-----" ]
+ [ "$(grep -c '^-----BEGIN ' "$2")" = 1 ]
+ /usr/sbin/xrmesh fingerprint "$2" >/dev/null
+else
+ [ "$#" = 1 ]
+fi
+mkdir -m 700 "$dst" "$dst/before" "$dst/config" "$dst/delta"
+for n in network firewall dhcp wireless; do
+ [ -f "/etc/config/$n" ] && [ ! -L "/etc/config/$n" ]
+ cp -p "/etc/config/$n" "$dst/before/$n"
+ cp -p "/etc/config/$n" "$dst/config/$n"
+done
+conf() { uci -c "$dst/config" -t "$dst/delta" "$@"; }
+if [ "$role" = node ]; then
+ i=0; matches=0
+ while conf -q get "network.@device[$i]" >/dev/null; do
+  if [ "$(conf -q get "network.@device[$i].name" || :)" = br-lan ]; then
+   matches=$((matches+1))
+   conf -q delete "network.@device[$i].ports" || :
+   conf add_list "network.@device[$i].ports=lan2"
+  fi
+  i=$((i+1))
+ done
+ [ "$matches" = 1 ]
+ for n in wan wan6; do if conf -q get "network.$n" >/dev/null; then conf set "network.$n.auto=0"; fi; done
+ i=0
+ while conf -q get "firewall.@zone[$i]" >/dev/null; do
+  conf set "firewall.@zone[$i].masq=0";conf set "firewall.@zone[$i].masq6=0";i=$((i+1))
+ done
+ for spec in xrdata:br-xr xrcable:br-xrw xrstandby:br-xrr; do
+  n=${spec%:*}; br=${spec#*:}
+  ! conf -q get "network.$n" >/dev/null || exit 1
+  ! conf -q get "network.dev_$n" >/dev/null || exit 1
+  ! conf -q get "dhcp.$n" >/dev/null || exit 1
+  ! conf -q get "firewall.$n" >/dev/null || exit 1
+  conf set "network.dev_$n=device"; conf set "network.dev_$n.name=$br"
+  conf set "network.dev_$n.type=bridge"; conf set "network.dev_$n.bridge_empty=1"
+  conf set "network.$n=interface"; conf set "network.$n.device=$br"; conf set "network.$n.proto=none"
+  conf set "dhcp.$n=dhcp"; conf set "dhcp.$n.interface=$n"; conf set "dhcp.$n.ignore=1"
+  conf set "dhcp.$n.ra=disabled"; conf set "dhcp.$n.dhcpv6=disabled"; conf set "dhcp.$n.ndp=disabled"
+  conf set "firewall.$n=zone";conf set "firewall.$n.name=$n";conf add_list "firewall.$n.device=$br"
+  conf set "firewall.$n.input=REJECT";conf set "firewall.$n.output=REJECT";conf set "firewall.$n.forward=ACCEPT"
+ done
+ conf add_list network.dev_xrcable.ports=lan3
+ /usr/sbin/xrmesh identity /etc/xrmesh node
+ cp "$2" /etc/xrmesh/gateway.pem
+else
+ # The plain 1G cable joins an existing gateway LAN bridge.
+ conf show network | grep -q lan3
+ conf set firewall.xrmesh_access=include
+ conf set firewall.xrmesh_access.type=nftables
+ conf set firewall.xrmesh_access.position=ruleset-append
+ conf set firewall.xrmesh_access.path=/etc/xr1710g/mesh-lan3.nft
+ conf set firewall.xrmesh_access.enabled=1
+ conf set firewall.xrmesh_control=rule
+ conf set firewall.xrmesh_control.src=lan
+ conf set firewall.xrmesh_control.family=ipv6
+ conf set firewall.xrmesh_control.proto=tcp
+ conf set firewall.xrmesh_control.src_ip=fe80::/10
+ conf set firewall.xrmesh_control.dest_ip=fe80::1710:1
+ conf set firewall.xrmesh_control.dest_port=9443
+ conf set firewall.xrmesh_control.target=ACCEPT
+ export IPKG_INSTROOT=/
+ set +u
+ . /lib/functions.sh
+ gid="$(group_add_next xrmesh)"
+ user_exists xrmesh || user_add xrmesh '' "$gid" "Mesh controller" /var/run/xrmesh-controller /bin/false
+ [ "$(id -u xrmesh)" != 0 ] && [ "$(id -g xrmesh)" = "$gid" ]
+ /usr/sbin/xrmesh identity /etc/xrmesh-controller gateway
+ chown xrmesh:xrmesh /etc/xrmesh-controller /etc/xrmesh-controller/identity.*
+ mkdir -m 700 /etc/xrmesh
+fi
+for n in network dhcp firewall; do conf commit "$n"; done
+for n in network dhcp firewall; do
+ cp -p "$dst/config/$n" "/etc/config/.$n.xrmesh"
+ mv -f "/etc/config/.$n.xrmesh" "/etc/config/$n"
+done
+sync
+echo "$role" >/etc/xrmesh/role
+sync
+if [ "$role" = gateway ]; then /usr/sbin/xrmesh fingerprint /etc/xrmesh-controller/identity.pem
+else /usr/sbin/xrmesh fingerprint /etc/xrmesh/identity.pem; fi

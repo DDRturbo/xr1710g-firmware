@@ -1,0 +1,7 @@
+#!/bin/sh
+if [ "$1" = call ]; then
+ case "$2" in
+  wps_status|wps_start|wps_stop|wan_detect) exec /usr/sbin/xr1710g-webctl api network "$2" ;;
+ esac
+fi
+exec /usr/share/xr1710g/t6-api-2/network.uc "$@"

@@ -1,0 +1,122 @@
+{
+  "xr1710g-base": {
+    "description": "XR1710G local administrator",
+    "read": {
+      "ubus": {
+        "xr1710g.flowsense": [
+          "status"
+        ],
+        "xr1710g.extension": [
+          "status"
+        ],
+        "xr1710g.mesh": [
+          "status",
+          "role",
+          "inventory"
+        ],
+        "xr1710g.network": [
+          "status",
+          "devices",
+          "traffic",
+          "wifi_status",
+          "wifi_advanced_status",
+          "wps_status",
+          "wan_detect"
+        ],
+        "xr1710g.recovery": [
+          "status",
+          "reset_check"
+        ],
+        "xr1710g.system": [
+          "zram_status",
+          "time_status",
+          "diag_poll",
+          "power_receipt",
+          "telemetry",
+          "log"
+        ],
+        "xr1710g.thermal": [
+          "status"
+        ],
+        "xr1710g.web": [
+          "status"
+        ],
+        "xr1710g.ssh": [
+          "status"
+        ],
+        "xr1710g.firmware": [
+          "status"
+        ],
+        "xr1710g.diag": [
+          "ping",
+          "traceroute",
+          "iperf_status",
+          "speedtest_status"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "xr1710g.thermal": [
+          "preset"
+        ],
+        "xr1710g.web": [
+          "disable",
+          "enable"
+        ],
+        "xr1710g.network": [
+          "wifi",
+          "wifi_advanced_set",
+          "preview",
+          "apply",
+          "confirm",
+          "cancel",
+          "wps_start",
+          "wps_stop"
+        ],
+        "xr1710g.mesh": [
+          "set_role",
+          "approve",
+          "remove"
+        ],
+        "xr1710g.system": [
+          "time_set",
+          "diag_start",
+          "diag_cancel",
+          "reboot_prepare",
+          "reboot_confirm",
+          "poweroff_prepare",
+          "poweroff_confirm"
+        ],
+        "xr1710g.recovery": [
+          "export",
+          "import_check",
+          "import_apply",
+          "factory_reset"
+        ],
+        "xr1710g.ssh": [
+          "config",
+          "key_add",
+          "key_delete",
+          "web_ingress"
+        ],
+        "xr1710g.firmware": [
+          "check_ota",
+          "download_ota",
+          "verify_staged",
+          "apply",
+          "set_auto_check"
+        ],
+        "xr1710g.auth": [
+          "change_password"
+        ],
+        "xr1710g.diag": [
+          "iperf_start",
+          "iperf_stop",
+          "speedtest_start",
+          "speedtest_cancel"
+        ]
+      }
+    }
+  }
+}

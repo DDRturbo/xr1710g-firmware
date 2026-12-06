@@ -1,0 +1,38 @@
+--- a/package/firmware/wireless-regdb/Makefile
++++ b/package/firmware/wireless-regdb/Makefile
+@@ -2,7 +2,7 @@
+ 
+ PKG_NAME:=wireless-regdb
+ PKG_VERSION:=2026.09.03
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ PKG_LICENSE:=ISC
+ PKG_LICENSE_FILES:=LICENSE
+ 
+--- /dev/null
++++ b/package/firmware/wireless-regdb/patches/510-us-6ghz-lpi-ap.patch
+@@ -0,0 +1,24 @@
++Allow AP mode on US 6 GHz for a fixed low-power indoor (LPI) access point.
++
++The US 6 GHz rule carries NO-IR, so the kernel marks all 59 channels no-IR
++and hostapd cannot start a 6 GHz AP (neither ACS nor a fixed channel).
++XR1710G is a fixed, mains-powered indoor router (FCC 47 CFR 15.407 LPI
++access point; hostapd he_6ghz_reg_pwr_type=0). Drop NO-IR, keep NO-OUTDOOR,
++and cap EIRP at 18 dBm: 5 dBm/MHz over a 20 MHz PPDU (beacons, management
++frames), so the LPI PSD limit holds at every channel width without driver
++PSD support. 80/160/320 MHz data stays below the 24/27/30 dBm LPI caps.
++
++---
++--- a/db.txt
+++++ b/db.txt
++@@ -2094,7 +2094,9 @@
++ 	(5850 - 5895 @ 40), (27), NO-OUTDOOR, AUTO-BW, NO-IR
++ 	# 6g band
++ 	# https://www.federalregister.gov/documents/2020/05/26/2020-11236/unlicensed-use-of-the-6ghz-band
++-	(5925 - 7125 @ 320), (12), NO-OUTDOOR, NO-IR
+++	# XR1710G: fixed low-power indoor (LPI) access point, 47 CFR 15.407.
+++	# 18 dBm EIRP = 5 dBm/MHz over 20 MHz, the narrowest PPDU an AP sends.
+++	(5925 - 7125 @ 320), (18), NO-OUTDOOR
++ 	# 60g band
++ 	# reference: section IV-D https://docs.fcc.gov/public/attachments/FCC-16-89A1.pdf
++ 	# channels 1-6 EIRP=40dBm(43dBm peak)

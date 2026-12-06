@@ -1,0 +1,24 @@
+#!/bin/sh
+# Rebind DirectInterface after netifd may have recreated br-lan. Verify that
+# the new Dropbear process owns the 22 listener on the current bridge.
+set -eu
+[ "$(uci -q get dropbear.main.DirectInterface)" = lan ]
+[ "$(uci -q get network.lan.device)" = br-lan ]
+/etc/init.d/dropbear enabled
+n=0
+until [ -d /sys/class/net/br-lan/brif/lan2 ] &&
+      [ "$(ubus call network.interface.lan status | jsonfilter -e '@.up')" = true ]; do
+ n=$((n+1)); [ "$n" -lt 12 ] || exit 1; sleep 1
+done
+index="$(cat /sys/class/net/br-lan/ifindex)"
+previous="$(cat /var/run/dropbear.main.pid 2>/dev/null || true)"
+/bin/busybox timeout 15 /etc/init.d/dropbear restart >/dev/null 2>&1
+n=0
+while [ "$n" -lt 12 ]; do
+ pid="$(cat /var/run/dropbear.main.pid 2>/dev/null || true)"
+ if [ -n "$pid" ] && [ "$pid" != "$previous" ] &&
+    [ "$index" = "$(cat /sys/class/net/br-lan/ifindex)" ] &&
+    /usr/sbin/xr1710g-webctl rescue-listener; then exit 0; fi
+ n=$((n+1)); sleep 1
+done
+exit 1

@@ -1,0 +1,96 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import * as uci from 'uci';
+
+function read(path, limit) {
+	let f = fs.open(path, 'r');
+	if (!f) return null;
+	let raw = f.read(limit + 1);
+	f.close();
+	return type(raw) == 'string' && length(raw) <= limit ? raw : null;
+}
+
+function decimal(path) {
+	let raw = read(path, 21);
+	let m = raw != null && match(raw, /^(0|[1-9][0-9]{0,19})\n?$/);
+	if (!m || (length(m[1]) == 20 && m[1] > '18446744073709551615')) return null;
+	return m[1];
+}
+
+function binding(device, driver) {
+	let base = '/sys/bus/platform/', dev = base + 'devices/' + device;
+	let children = fs.lsdir(dev);
+	if (children == null) return 'unknown';
+	if (index(children, 'driver') < 0) return 'unbound';
+	let actual = fs.realpath(dev + '/driver'), expected = fs.realpath(base + 'drivers/' + driver);
+	if (!actual || !expected) return 'unknown';
+	return actual == expected ? 'bound' : 'other';
+}
+
+function count_rows(path, ppe) {
+	let raw = read(path, 262144);
+	if (raw == null) return null;
+	if (!length(raw)) return 0;
+	if (substr(raw, -1) != '\n') return null;
+	let rows = split(substr(raw, 0, -1), '\n'), n = 0;
+	for (let row in rows) {
+		if (ppe) {
+			if (!match(row, /^[0-9a-f]{5} BND[ \t]+[^ \t]+/) ||
+			    !match(row, / packets=[0-9]+ bytes=[0-9]+$/)) return null;
+			n++;
+		} else {
+			if (!match(row, /^(ipv4|ipv6)[ \t]+[0-9]+[ \t]+[^ \t]+[ \t]+[0-9]+[ \t]/) ||
+			    !match(row, /[ \t]src=[^ \t]+[ \t]+dst=[^ \t]+/)) return null;
+			if (match(row, /(^|[ \t])\[HW_OFFLOAD\]([ \t]|$)/)) n++;
+		}
+	}
+	return n;
+}
+
+function option(c, name) {
+	let v = c.get('firewall', '@defaults[0]', name);
+	return v === '0' ? false : v === '1' ? true : null;
+}
+
+function status() {
+	let dt = read('/proc/device-tree/soc/npu@1e900000/compatible', 256);
+	let compatible = dt && substr(dt, -1) == chr(0) ?
+		index(split(dt, chr(0)), 'airoha,en7581-npu') >= 0 : null;
+	let c = uci.cursor('/etc/config', '/dev/null');
+	let drivers = fs.lsdir('/sys/bus/platform/drivers');
+	let ct = count_rows('/proc/net/nf_conntrack', false);
+	let bound = count_rows('/sys/kernel/debug/ppe/bind', true);
+	let ports = {};
+	for (let name in ['wan', 'lan1', 'lan2', 'lan3']) {
+		let base = '/sys/class/net/' + name + '/', idx = decimal(base + 'ifindex');
+		let p = { ifindex: idx };
+		for (let field in ['rx_bytes', 'tx_bytes', 'rx_errors', 'tx_errors'])
+			p[field] = decimal(base + 'statistics/' + field);
+		if (idx !== decimal(base + 'ifindex') || !idx || idx == '0')
+			p = { ifindex: null, rx_bytes: null, tx_bytes: null, rx_errors: null, tx_errors: null };
+		ports[name] = p;
+	}
+	let boot = trim(read('/proc/sys/kernel/random/boot_id', 37) ?? '');
+	let uptime = match(read('/proc/uptime', 64) ?? '', /^([0-9]+\.[0-9]+) /);
+	return {
+		schema: 1, compatible: compatible,
+		npu_driver_registered: drivers == null ? null : index(drivers, 'airoha-npu') >= 0,
+		npu_driver: binding('1e900000.npu', 'airoha-npu'),
+		npu_clock_hz: decimal('/sys/kernel/debug/clk/npu/clk_rate'),
+		ethernet_driver: binding('1fb50000.ethernet', 'airoha_eth'),
+		software_offload_configured: option(c, 'flow_offloading'),
+		hardware_offload_configured: option(c, 'flow_offloading_hw'),
+		hw_conntracks: ct, ppe_bound: bound,
+		observation: ct > 0 || bound > 0 ? 'observed' :
+			ct === 0 && bound === 0 ? 'none_observed' : 'unknown',
+		boot_id: match(boot, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/) ? boot : null,
+		uptime_s: uptime ? uptime[1] : null, ports: ports
+	};
+}
+
+if (length(ARGV) == 1 && ARGV[0] == 'list') { print('{"status":{}}\n'); exit(0); }
+if (length(ARGV) != 2 || ARGV[0] != 'call' || ARGV[1] != 'status') exit(1);
+let input = fs.stdin.read(4097), req = null;
+try { if (type(input) == 'string' && length(input) <= 4096) req = json(input); } catch (e) {}
+printf('%J\n', type(req) == 'object' && !length(keys(req)) ? status() : { error: 'invalid_argument' });

@@ -1,0 +1,57 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+
+const methods = { status: {} };
+const installedMarker = '/usr/libexec/xr1710g-modules/extension-installed';
+const activeMarker = '/etc/xr1710g/extension-active';
+const regDir = '/etc/xr1710g/extension.d';
+
+function readKabi() {
+	let raw = fs.readfile('/lib/apk/db/installed', 1048576);
+	if (!raw) return null;
+	for (let block in split(raw, '\n\n')) {
+		let name = null, ver = null;
+		for (let line in split(block, '\n')) {
+			if (substr(line, 0, 2) == 'P:') name = substr(line, 2);
+			else if (substr(line, 0, 2) == 'V:') ver = substr(line, 2);
+		}
+		if (name == 'kernel' && ver) return ver;
+	}
+	return null;
+}
+
+function readExtensions() {
+	let items = [];
+	for (let name in fs.lsdir(regDir) ?? []) {
+		if (!match(name, /^[a-z0-9][a-z0-9._-]{0,63}\.json$/)) continue;
+		let p = regDir + '/' + name, st = fs.lstat(p);
+		if (!st || st.type != 'file' || st.uid != 0 || (st.mode & 0022) || st.nlink != 1 || st.size > 65536) continue;
+		try {
+			let data = json(fs.readfile(p, 65537));
+			if (type(data?.id) == 'string' && type(data?.version) == 'string')
+				push(items, { id: data.id, version: data.version, name: data.name ?? data.id });
+		} catch (e) {}
+	}
+	return items;
+}
+
+function status() {
+	let kabi = readKabi();
+	let board = trim(fs.readfile('/tmp/sysinfo/board_name', 128) ?? '');
+	let extensions = readExtensions();
+	let installed = !!(fs.lstat(installedMarker) || fs.lstat(activeMarker) || length(extensions));
+	return {
+		ok: true,
+		contract_version: 1,
+		board,
+		kabi,
+		installed,
+		extensions,
+		trust_key: '/etc/xr1710g/trust/extension-release.pub'
+	};
+}
+
+if (length(ARGV) == 1 && ARGV[0] == 'list') { printf('%J\n', methods); exit(0); }
+if (length(ARGV) != 2 || ARGV[0] != 'call' || ARGV[1] != 'status') exit(1);
+printf('%J\n', status());

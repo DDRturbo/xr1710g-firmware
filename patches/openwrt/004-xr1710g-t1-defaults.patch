@@ -1,0 +1,18 @@
+diff --git a/target/linux/airoha/an7581/base-files/etc/uci-defaults/90-xr1710g-t1-defaults b/target/linux/airoha/an7581/base-files/etc/uci-defaults/90-xr1710g-t1-defaults
+new file mode 100644
+--- /dev/null
++++ b/target/linux/airoha/an7581/base-files/etc/uci-defaults/90-xr1710g-t1-defaults
+@@ -0,0 +1,13 @@
++#!/bin/sh
++
++. /lib/functions.sh
++[ "$(board_name)" = gemtek,xr1710g-ubi ] || exit 0
++
++uci -q set 'firewall.@defaults[0].flow_offloading=0' || exit 1
++uci -q set 'firewall.@defaults[0].flow_offloading_hw=0' || exit 1
++uci -q commit firewall || exit 1
++
++# T1 ships the uhttpd package before the management service is configured.
++uci -q delete uhttpd.main.listen_http || :
++uci -q delete uhttpd.main.listen_https || :
++uci -q commit uhttpd && /etc/init.d/uhttpd disable

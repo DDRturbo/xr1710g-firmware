@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+ list) printf '%s\n' '{"status":{},"check_ota":{},"download_ota":{},"verify_staged":{"keep_config":true,"binding":""},"apply":{"token":"","keep_config":true,"binding":""},"set_auto_check":{"enabled":true},"stage_package":{}}' ;;
+ call) exec /usr/sbin/xr1710g-webctl api firmware "$2" ;;
+ *) exit 1 ;;
+esac

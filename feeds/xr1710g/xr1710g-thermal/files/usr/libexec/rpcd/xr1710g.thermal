@@ -1,0 +1,49 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import { dir, private_dir, now_ms, gate, load_state, save_state, revision, floors, read_preset, store_preset } from 'xr1710g.thermal-state';
+
+// rpcd exec derives the ubus signature from JSON value types; 32 denotes int32.
+const methods = { status: {}, manual: { pwm: 32, seconds: 32, expected: '' },
+	preset: { profile: '', expected: '' }, auto: { expected: '' } };
+function error(code) { return { ok: false, error: code }; }
+
+function call(method, req) {
+	if (type(req) != 'object' || length(keys(req)) != length(keys(methods[method])))
+		return error('invalid_argument');
+	for (let k in keys(methods[method])) if (!exists(req, k)) return error('invalid_argument');
+	if (method != 'status' && (type(req.expected) != 'string' ||
+	    !match(req.expected, /^[0-9a-f-]{36}\/[0-9]{1,12}$/))) return error('invalid_argument');
+	if (method == 'manual' && (type(req.pwm) != 'int' || req.pwm < 54 || req.pwm > 255 ||
+	    type(req.seconds) != 'int' || req.seconds < 2 || req.seconds > 300)) return error('invalid_argument');
+	if (method == 'preset' && (type(req.profile) != 'string' || !exists(floors,req.profile))) return error('invalid_argument');
+	if (!private_dir(false)) return error('unavailable');
+	let g = gate();
+	if (!g) return error('busy');
+	let owner = fs.open(dir + '/owner', 'r');
+	if (!owner || owner.lock('sn')) return error('unavailable');
+	// Only EWOULDBLOCK proves another fd owns the lock; other errors are unavailable.
+	if (fs.error() != 'Resource temporarily unavailable') return error('unavailable');
+	let s = load_state(), now = now_ms();
+	if (!s?.sample || s.sampled_ms == null || now == null ||
+	    now < s.sampled_ms || now - s.sampled_ms > 3500) return error('unavailable');
+	if (method == 'status') {
+		let left = s.until_ms == null || s.until_ms <= now ? 0 : s.until_ms - now;
+		return { ok: true, preset: read_preset(), revision: revision(s), requested_pwm: s.requested_pwm,
+			remaining_ms: left, sample_age_ms: now - s.sampled_ms, sample: s.sample };
+	}
+	if (req.expected !== revision(s)) return error('stale');
+	if (method == 'manual' && (s.sample.reason != null || !s.sample.verified))
+		return error('protected');
+	if (method == 'preset' && !store_preset(req.profile)) return error('preset_io');
+	s.requested_pwm = method == 'manual' ? req.pwm : null;
+	s.until_ms = method == 'manual' ? now + req.seconds * 1000 : null;
+	s.sequence++;
+	return save_state(s) ? { ok: true, submitted: true, revision: revision(s) } : error('state_io');
+}
+
+if (length(ARGV) == 1 && ARGV[0] == 'list') { printf('%J\n', methods); exit(0); }
+if (length(ARGV) != 2 || ARGV[0] != 'call' || !exists(methods, ARGV[1])) exit(1);
+let input = fs.stdin.read(4097), req = null;
+try { if (type(input) == 'string' && length(input) <= 4096) req = json(input); } catch (e) {}
+printf('%J\n', call(ARGV[1], req));

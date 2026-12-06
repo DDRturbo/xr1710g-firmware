@@ -1,0 +1,154 @@
+#!/bin/sh
+set -eu
+exec 1>&2
+umask 077
+state=/etc/xrmesh-switch
+mkdir -p "$state"
+exec 9<"$state"
+flock -n 9 || exit 1
+mkdir -p /var/run/xr1710g-mesh
+chmod 0700 /var/run/xr1710g-mesh
+exec 8>>/var/run/xr1710g-mesh/lock
+flock -n 8 || exit 1
+
+factory_wifi() {
+ local marker=/etc/xr1710g/factory-wifi.sha256
+ [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(stat -c '%u:%a:%h' "$marker")" = 0:600:1 ] &&
+ [ -f /etc/config/wireless ] && [ ! -L /etc/config/wireless ] &&
+ [ "$(stat -c '%u:%a:%h' /etc/config/wireless)" = 0:600:1 ] &&
+ [ "$(cat "$marker")" = "$(sha256sum /etc/config/wireless | cut -d' ' -f1)" ]
+}
+resume_factory() {
+ [ "$factory_quiesced" != 1 ] || ! factory_wifi || /sbin/wifi up
+}
+factory_quiesced=0
+restore() {
+ [ -d "$state/in-progress" ] || return 0
+ for name in network dhcp firewall wireless; do
+  cp -p "$state/in-progress/$name" "/etc/config/.$name.restore"
+  mv "/etc/config/.$name.restore" "/etc/config/$name"
+ done
+ for name in xrmesh xrmesh-controller xrmesh-commission; do
+  if [ -d "$state/in-progress/$name" ]; then
+   [ ! -e "/etc/$name" ] || mv "/etc/$name" "$state/in-progress/replaced-$name"
+   mv "$state/in-progress/$name" "/etc/$name"
+  elif [ -f "$state/in-progress/absent-$name" ] && [ -e "/etc/$name" ]; then
+   mv "/etc/$name" "$state/in-progress/replaced-$name"
+  fi
+ done
+ if [ -s "$state/in-progress/original-role" ]; then cp "$state/in-progress/original-role" /etc/xrmesh/role; fi
+ rm -rf "$state/last-recovery"
+ mv "$state/in-progress" "$state/last-recovery"
+ sync
+}
+[ "$#" -eq 1 ] || exit 2
+case "$1" in
+ recover) restore; exit;;
+ gateway) target=gateway;;
+ leaf) target=node;;
+ *) exit 2;;
+esac
+[ ! -e "$state/in-progress" ]
+[ ! -e /etc/xr1710g/network-rollback/trial ]
+[ ! -e /etc/xr1710g/mesh-pending.wireless ]
+[ ! -e /var/run/xr1710g-mesh/request ]
+old="$(cat /etc/xrmesh/role 2>/dev/null || true)"
+case "$old" in ""|gateway|node) ;; *) exit 1;; esac
+[ "$old" != "$target" ] || exit 0
+# A retired profile restores a predecessor. Refuse if a monitored file has
+# independent owner edits that would otherwise be silently overwritten.
+if [ -n "$old" ]; then
+ for cfg in network dhcp firewall; do cmp -s "/etc/config/$cfg" "/etc/xrmesh-commission/config/$cfg" || exit 1; done
+fi
+if [ "$target" = node ]; then
+ cert=/etc/xr1710g/mesh-peer.pem
+ [ -f "$cert" ] && [ ! -L "$cert" ] && [ "$(stat -c %u "$cert")" = 0 ]
+ /usr/sbin/xrmesh fingerprint "$cert" >/dev/null
+ [ ! -e /usr/libexec/xr1710g-modules/extension-installed ]
+ [ ! -e /etc/xr1710g/extension-active ]
+ installed="$(ubus call xr1710g.extension status | jsonfilter -e '@.installed')"
+ [ "$installed" = false ] || exit 1
+fi
+stage="$(mktemp -d "$state/.switch.XXXXXX")"
+printf '%s' "$old" >"$stage/original-role"
+for name in xrmesh xrmesh-controller xrmesh-commission; do
+ [ -e "/etc/$name" ] || touch "$stage/absent-$name"
+done
+for name in network dhcp firewall wireless; do cp -p "/etc/config/$name" "$stage/$name"; done
+if [ -n "$old" ]; then /etc/init.d/xrmesh stop; fi
+mv "$stage" "$state/in-progress"
+stage="$state/in-progress"
+trap 'restore && /etc/init.d/network reload && resume_factory && /etc/init.d/firewall reload && /usr/libexec/xr1710g-rebind-rescue && /etc/init.d/xrmesh start' EXIT
+sync
+if [ -n "$old" ]; then /usr/sbin/xrmesh-decommission restore-before-commissioning; fi
+for name in xrmesh xrmesh-controller xrmesh-commission; do
+ if [ -e "/etc/$name" ]; then mv "/etc/$name" "$stage/$name"; fi
+done
+# The retired node's role is part of the rollback image.
+if [ -n "$old" ]; then printf '%s\n' "$old" >"$stage/xrmesh/role"; fi
+# The cold provisioner requires every AP down. Adapt only an unchanged T7 factory
+# template and leave its original bytes in the existing rollback transaction.
+if factory_wifi; then
+ for n in /tmp/.uci/wireless /var/run/uci/wireless; do [ ! -s "$n" ] || exit 1; done
+ mkdir -m 700 "$stage/factory-wifi" "$stage/factory-wifi/edit" "$stage/factory-wifi/delta"
+ cp -p /etc/config/wireless "$stage/factory-wifi/original"
+ cp -p /etc/config/wireless "$stage/factory-wifi/edit/wireless"
+ for i in 0 1 2; do
+  uci -c "$stage/factory-wifi/edit" -t "$stage/factory-wifi/delta" set "wireless.@wifi-iface[$i].disabled=1"
+ done
+ uci -c "$stage/factory-wifi/edit" -t "$stage/factory-wifi/delta" commit wireless
+ factory_wifi || exit 1
+ factory_quiesced=1
+ /sbin/wifi down
+ n=0
+ while :; do
+  radios=$(ubus -t 4 call network.wireless status) || exit 1
+  if ! printf '%s' "$radios" | grep -Eq '"(up|pending)"[[:space:]]*:[[:space:]]*true'; then break; fi
+  n=$((n+1)); [ "$n" -lt 12 ] || exit 1; sleep 1
+ done
+ cp -p "$stage/factory-wifi/edit/wireless" /etc/config/.wireless.xrmesh
+ mv -f /etc/config/.wireless.xrmesh /etc/config/wireless
+fi
+if [ "$target" = node ]; then /usr/sbin/xrmesh-provision node "$cert" >/dev/null
+else /usr/sbin/xrmesh-provision gateway >/dev/null; fi
+if [ "$factory_quiesced" = 1 ]; then
+ cp -p "$stage/factory-wifi/original" /etc/xrmesh-commission/before/wireless
+ if [ "$target" = gateway ]; then
+  cp -p "$stage/factory-wifi/original" /etc/xrmesh-commission/config/wireless
+  cp -p "$stage/factory-wifi/original" /etc/config/.wireless.xrmesh
+  mv -f /etc/config/.wireless.xrmesh /etc/config/wireless
+ fi
+fi
+# Restore the same controller identity and enrolled members when returning
+# to a previously used role. A changed gateway certificate starts a fresh leaf.
+saved="$state/profile-$target"
+if [ -d "$saved/xrmesh" ] && { [ "$target" = gateway ] || cmp -s "$cert" "$saved/xrmesh/gateway.pem"; }; then
+ for name in xrmesh xrmesh-controller; do
+  [ -d "$saved/$name" ] || continue
+  if [ -e "/etc/$name" ]; then mv "/etc/$name" "$stage/generated-$name"; fi
+  cp -a "$saved/$name" "/etc/$name"
+ done
+ printf '%s\n' "$target" >/etc/xrmesh/role
+fi
+/etc/init.d/network reload
+resume_factory
+/etc/init.d/firewall reload
+/etc/init.d/dnsmasq reload
+n=0
+while :; do
+ if [ "$target" = node ]; then [ -d /sys/class/net/br-xrw/brif/lan3 ] && break
+ else [ -d /sys/class/net/br-lan/brif/lan3 ] && break; fi
+ n=$((n+1)); [ "$n" -lt 15 ] || exit 1; sleep 1
+done
+/usr/libexec/xr1710g-rebind-rescue
+if [ "$target" = gateway ]; then
+ sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+fi
+/etc/init.d/xrmesh start
+sync
+case "$old" in gateway|node) slot="$state/profile-$old";; *) slot="$state/before-first";; esac
+rm -rf "$slot"
+mv "$stage" "$slot"
+rm -rf "$slot/generated-xrmesh" "$slot/generated-xrmesh-controller"
+trap - EXIT
+sync

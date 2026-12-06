@@ -1,0 +1,170 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import * as ubus from 'ubus';
+import * as extension from 'xr1710g.extension';
+
+const t=json(fs.readfile('/usr/share/xr1710g/menu-zh.json'));
+let bus=ubus.connect(), profiles=['auto','quiet','balanced','strong'];
+function line(v) { print(v,'\n'); }
+function field(k,v) { line(k+'　'+(v ?? t.unknown)); }
+function invalid() { line(t.invalid); exit(2); }
+let echoHidden=false;
+function restoreEcho(){if(echoHidden){system(['/bin/busybox','stty','echo']);echoHidden=false;}}
+signal('INT',()=>{restoreEcho();exit(130);});
+signal('TERM',()=>{restoreEcho();exit(143);});
+function input(label,pattern,limit,hidden) {
+ print(label); fs.stdout.flush();
+ let tty=hidden && system(['/bin/busybox','test','-t','0'])==0;
+ if(tty && system(['/bin/busybox','stty','-echo'])!=0) {line(t.unavailable);exit(1);}
+ echoHidden=!!tty;
+ let s='', bad=false;
+ while(true) {
+  let ch=fs.stdin.read(1);
+  if(ch==null || ch==''){restoreEcho();exit(0);}
+  if(ch=='\n')break;
+  if(length(s)>=limit || ord(ch)<32 || ord(ch)==127) bad=true;
+  else s+=ch;
+ }
+ if(tty){restoreEcho();line('');}
+ let m=match(s,pattern);
+ if(bad || !m || m[0]!==s) invalid();
+ return s;
+}
+function choice(max) {
+ let s=input(t.choose,/^(0|[1-9][0-9]?)$/,2);
+ if(+s>max) invalid();
+ return +s;
+}
+function yes() {if(input(t.yes,/^[01]$/,1)=='1') return true;line(t.cancel);return false;}
+function rows(labels,zero){for(let i,v in labels) line((+i+1)+'. '+v);line('0. '+zero);}
+function call(obj,op,q) {
+ let connection=obj=='mesh' && op=='set_role'?ubus.connect('/var/run/ubus/ubus.sock',95):bus;
+ let r=connection?.call('xr1710g.'+obj,op,q ?? {});
+ return !r || connection.error(true) ? {ok:false} : r;
+}
+function safe(v) {return type(v)=='string' && length(v)<=100 && index(v,chr(0))<0 && !match(v,/[[:cntrl:]]/) ? v : null;}
+function num(v){return type(v)=='int' || type(v)=='double' ? v:null;}
+function ipfield(k,v4){
+ let s=input(k,/^[a-fA-F0-9:.]+$/,45),a=iptoarr(s);
+ if(!a || (v4 && (length(a)!=4 || arrtoip(a)!=s))) invalid();
+ return arrtoip(a);
+}
+function integer(k){let n=+input(k,/^[1-9][0-9]{0,4}$/,5);if(n>65534)invalid();return n;}
+function extensionView() {
+ let r=extension.status(), descriptor=extension.menu();
+ field(t.extension,r.ok===true?(r.installed?(descriptor?.name ?? t.installed):t.absent):null);
+ if(r.ok) field(t.compatible,safe(r.kabi));
+ if(r.installed && descriptor) field(t.protection,safe(r.protection));
+}
+function webView(r){field(t.web,r.ok && r.enabled && r.tls?t.enabled:r.ok && !r.enabled && !r.tls?t.disabled:null);}
+function meshView(){let r=call('mesh','role');field(t.role,r.ok?(r.role=='leaf'?t.leaf:t.gateway):null);}
+function heat(){
+ let r=call('thermal','status'),s=r.sample,i=index(profiles,r.preset);
+ field(t.profile,i>=0?t.options[2][i+1]:null);
+ field(t.temperature,num(s?.max_mc)!=null?sprintf('%.1f °C',s.max_mc/1000):null);
+ field(t.fan,num(s?.rpm)!=null?s.rpm+' '+t.rpm:null);
+ if(s?.reason)line(t.msgProtect);
+}
+function ports(r){for(let n in ['wan','lan1','lan2','lan3']){
+ let val=r.ports?.[n];field(n=='wan'?t.wan:t.port+' '+substr(n,3),val?.carrier==null?null:val.carrier?t.online:t.offline);
+}}
+function memory(){
+ let r=bus.call('system','info',{}), z=call('system','zram_status');
+ field(t.memory,num(r?.memory?.available)!=null?int(r.memory.available/1048576)+' '+t.unit:null);
+ field(t.zram,num(r?.swap?.total)!=null && z.ok?int(r.swap.total/1048576)+' '+t.unit:null);
+}
+function overview(){let r=bus.call('system','board',{});field(t.model,safe(r?.model));field(t.version,safe(r?.release?.version));
+ memory();heat();ports(call('network','status'));meshView();webView(call('web','status'));extensionView();}
+function network(n){
+ if(n==3){
+  let p=fs.popen('/usr/libexec/rpcd/xr1710g.network ssh-confirm 2>/dev/null','r'),rv=p?.read(512),ok=p && p.close()==0;
+  line(ok && json(rv)?.ok?t.done:t.confirmFail);return;
+ }
+ if(n==1 || n==10){let r=call('network','status');if(!r.ok){line(t.unavailable);return;}
+  if(n==1){ports(r);field(t.lan,safe(r.interfaces?.lan?.runtime?.ipv4?.[0]?.address));field(t.connect,({dhcp:t.dynamic,static:t.static,pppoe:t.dial})[r.interfaces?.wan?.configured?.protocol]);}
+  else {field(t.denies,''+length(r.routed_deny)+' '+t.countUnit);for(let row in r.routed_deny)line(safe(row.src)+' '+t.toward+' '+safe(row.dst));}return;
+ }
+ if(n==8){let r=call('network','wifi_status');if(!length(r.networks))line(t.noRadio);
+  for(let a in r.networks) field(({'2g':'2.4 GHz','5g':'5 GHz','6g':'6 GHz'})[a.band],safe(a.ssid));return;}
+ if(n==9){let band=+input(t.band,/^[1-3]$/,1),ssid=input(t.ssid,/^[A-Za-z0-9._ -]{1,32}$/,32);
+  let password=input(t.wifiKey,/^[A-Za-z0-9._@+-]{12,63}$/,63,true);
+  line(call('network','wifi',{band:['2g','5g','6g'][band-1],ssid,password}).ok?t.setWifi:t.failure);return;}
+ let q={}, credentials={};
+ if(n==2)q={kind:'lan',address:ipfield(t.addr,true),netmask:ipfield(t.mask,true),start:integer(t.start),limit:integer(t.count)};
+ if(n==4)q={kind:'wan',protocol:'dhcp'};
+ if(n==5)q={kind:'wan',protocol:'static',address:ipfield(t.wanAddr,true),netmask:ipfield(t.mask,true),gateway:ipfield(t.router,true),dns:[ipfield(t.dns,true)]};
+ if(n==6){q={kind:'wan',protocol:'pppoe'};credentials={username:input(t.ppp,/^[A-Za-z0-9.@_+-]{1,96}$/,96),password:input(t.pass,/^[A-Za-z0-9.@_+-]{1,96}$/,96,true)};}
+ if(n==7)q={kind:'wan6',enabled:input(t.ipv6,/^[12]$/,1)=='1',address:'try',prefix:'auto'};
+ if(n>=11)q={kind:n==11?'deny':'remove_deny',src:ipfield(t.src),dst:ipfield(t.dst)};
+ // A LAN address change is kept at once (no confirmation step); this SSH session
+ // to the old address usually ends, so say so before applying. Only WAN/WAN6
+ // changes wait for confirmation and roll back on their own.
+ if(n==2){line(t.lanNotice);if(!yes())return;}
+ let r=call('network','ssh_change',{change:q,credentials});
+ line(!r.ok?t.failure:r.phase=='awaiting_confirmation'?t.wanTrial:n==2?t.lanDone+' '+(safe(r.management_address) ?? q.address):t.done);
+}
+function mesh(n){
+ if(n==1){meshView();return;}
+ if(n<=3){
+  if(n==3)line(t.pairHint);
+  if(!yes())return;
+  line(t.switching);
+  let want=n==3?'leaf':'gateway',r=call('mesh','set_role',{role:want});
+  if(!r.ok)r=call('mesh','role');
+  line(r.ok && r.commissioned && r.role==want?t.done:t.pairFail);
+  return;
+ }
+ if(n==4){let r=call('mesh','inventory');if(!r.ok){line(t.pairFail);return;}field(t.pending,'');let found=false;
+  for(let x in r.inventory?.Pending ?? []) {let id=type(x)=='string'?x:x.ID;if(id && match(id,/^[a-f0-9]{64}$/)){line(id);found=true;}}if(!found)line(t.none);return;}
+ let id=input(t.ident,/^[a-f0-9]{64}$/,64);if(yes())line(call('mesh',n==5?'approve':'remove',{id}).ok?t.done:t.pairFail);
+}
+function extensionItems() {
+ let descriptor=extension.menu();
+ if(descriptor) return descriptor.actions;
+ let items=[{id:'status',label:t.options[5][0]},{id:'install',label:t.options[5][1]}];
+ if(extension.recoveryNeeded()) push(items,{id:'uninstall',label:t.recoveryOption});
+ return items;
+}
+function manageExtension(item) {
+ if(item.id=='status'){extensionView(); return;}
+ if(item.id=='install') line(t.inputHint);
+ if(yes()) line(extension.change(item.id)?t.done:t.wiredFailure);
+}
+function maintain(n){
+ if(n==1){line(t.diag);
+  let binding=replace(trim(fs.readfile('/proc/sys/kernel/random/uuid')),/-/g,'');binding+=binding;
+  let d=call('system','diag_start',{binding,kind:'cpu_ticks'});
+  if(d.ok){sleep(2100);let result=call('system','diag_poll',{binding,id:d.id});if(result.ok) print(sprintf('%J',result.result),'\n');}
+  for(let entry in [['system','zram_status'],['flowsense','status'],['recovery','status']])printf('%J\n',call(entry[0],entry[1]));return;}
+ if(n==2){memory();return;}
+ if(n==5){line(call('recovery','reset_check').reset_ready?t.resetYes:t.resetNo);return;}
+ if(n==3 || n==4){line(t.backupWeb);return;}
+ if(!yes())return;
+ let kind=n==6?'reboot':'poweroff',binding=replace(trim(fs.readfile('/proc/sys/kernel/random/uuid')),/-/g,'');
+ binding+=binding;let r=call('system',kind+'_prepare',{binding});
+ line(r.ok && call('system',kind+'_confirm',{binding,id:r.id}).ok?t.submitted:t.failure);
+}
+function action(section,n){
+ if(section==1){overview();return;}
+ if(section==2){network(n);return;}
+ if(section==3){if(n==1){heat();return;}
+  let r=call('thermal','status');line(r.ok && call('thermal','preset',{expected:r.revision,profile:profiles[n-2]}).ok?t.done:t.failure);return;}
+ if(section==4){mesh(n);return;}
+ if(section==5){if(n==1){webView(call('web','status'));return;}
+  let r=call('web',n==2?'disable':'enable');
+  line(r.ok?(n==2?t.closed:t.opened):r.error=='management_configuration_pending'?t.pendingWeb:index(['rescue_public_key','ssh_listener','ssh_configuration','ssh_boot_disabled','lan2_unavailable','lan2_firewall'],r.error)>=0?t.refused:t.refusedOther);return;}
+ maintain(n);
+}
+if(fs.stat('/proc/self')?.uid!==0){line(t.root);exit(1);}
+if(!bus){line(t.unavailable);exit(1);}
+while(true){
+ line('\n'+t.title);rows(t.sections,t.exit);let section=choice(length(t.sections));if(!section)break;
+ while(true){
+  let items=section==6?extensionItems():null;
+  let options=items?map(items,(item)=>item.label):t.options[section-1];
+  let title=items?(extension.menu()?.name ?? t.sections[5]):t.sections[section-1];
+  line('\n'+title);rows(options,t.back);let n=choice(length(options));if(!n)break;
+  try{if(items) manageExtension(items[n-1]); else action(section,n);}catch(e){line(t.unavailable);}
+ }
+}

@@ -1,0 +1,14 @@
+config rpcd
+	option socket '/var/run/ubus/ubus.sock'
+	# A role switch can outlast 30s while netifd and the rescue listener settle.
+	option timeout '180'
+
+config login
+	option username 'admin'
+	option password '$p$root'
+	list read 'xr1710g-base'
+	list write 'xr1710g-base'
+	# Optional local extensions ship their own ACL group named xr1710g-ext-<id>
+	# (EXTENSION-CONTRACT §4); rpcd matches these entries as shell patterns.
+	list read 'xr1710g-ext-*'
+	list write 'xr1710g-ext-*'

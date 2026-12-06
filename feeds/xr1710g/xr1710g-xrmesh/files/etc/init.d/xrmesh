@@ -1,0 +1,42 @@
+#!/bin/sh /etc/rc.common
+START=98
+USE_PROCD=1
+instance() {
+ local name="$1" user="$2"
+ shift 2
+ procd_open_instance "$name"
+ procd_set_param command "$@"
+ procd_set_param user "$user"
+ procd_set_param respawn 3600 5 0
+ procd_close_instance
+}
+# rc.common calls service_stopped after procd_kill.
+stop_service() { xrmesh_stop_instance=$1; }
+service_stopped() {
+ [ -z "$xrmesh_stop_instance" ] || return 0
+ case "$(cat /etc/xrmesh/role 2>/dev/null)" in
+ gateway)
+  [ ! -S /var/run/xrmesh-controller/admin.sock ] || rm -f /var/run/xrmesh-controller/admin.sock ;;
+ node)
+  if [ -e /var/run/netns/xrmesh-control ]; then
+   ip netns del xrmesh-control || return 1
+  fi ;;
+ esac
+}
+start_service() {
+ local role
+ role="$(cat /etc/xrmesh/role 2>/dev/null)" || return 0
+ umask 077
+ mkdir -p /var/run/xrmesh
+ case "$role" in
+ gateway)
+  id xrmesh >/dev/null 2>&1 || return 1
+  ip -6 addr replace fe80::1710:1/64 dev br-lan || return 1
+  mkdir -p /var/run/xrmesh-controller
+  chown xrmesh:xrmesh /var/run/xrmesh-controller
+  instance controller xrmesh /usr/sbin/xrmesh gateway
+  instance gateway-local root /usr/sbin/xrmesh local ;;
+ node) instance node root /usr/libexec/xrmesh-node-start ;;
+ *) return 1 ;;
+ esac
+}
